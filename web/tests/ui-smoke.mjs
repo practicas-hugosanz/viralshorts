@@ -92,6 +92,63 @@ check('pódcast abajo', look.swap);
 check('en 1:1 el monitor es cuadrado y cabe en su columna', look.formato);
 for (const style of ['box', 'marker', 'neon', 'minimal', 'classic']) check(`estilo ${style} en el monitor`, look['estilo_' + style]);
 
+// ------------------------------------------------------------ novedades 1.11
+const nuevo = await run(`(async () => {
+  const out = {};
+  document.querySelector('[data-tpl="streamer"]').click();
+  $("background").value = "fondo.mp4";
+  out.streamer = $("st_layout").value === "stream" && $("screen").classList.contains("mode-stream")
+    && $("step-2").hidden && collect(false).background === "" && !$("comp-stream").hidden && !$("comp-stack").hidden;
+  $("background").value = "";
+  document.querySelector('[data-tpl="clasico"]').click();
+  // El gancho: en «Dividido» va en la costura; a mano, donde se diga.
+  out.ganchoAuto = $("ph_hook").style.top === "42%";
+  $("st_hookpos").value = "bottom"; $("st_hookpos").dispatchEvent(new Event("input"));
+  out.ganchoAbajo = $("ph_hook").style.top === "74%" && collect(false).style.hook_pos === "bottom";
+  $("st_hookpos").value = "auto"; $("st_hookpos").dispatchEvent(new Event("input"));
+  $("fx-trim").click();
+  out.recorte = collect(false).style.trim_burned === "false";
+  $("fx-trim").click();
+  // IA local: los campos salen solo si se elige.
+  out.llmOculto = $("llm-local").hidden;
+  $("st_llmprov").value = "local"; $("st_llmprov").dispatchEvent(new Event("change"));
+  out.llmLocal = !$("llm-local").hidden && collect(false).style.llm_provider === "local";
+  $("st_llmprov").value = "claude"; $("st_llmprov").dispatchEvent(new Event("change"));
+  // Programar varios: se eligen cuales, con su fecha.
+  const items = Array.from({ length: 8 }, (_, i) => ({ id: "r/short_" + i + ".mp4", titulo: "Short " + i }));
+  openYtPlan(items, true);
+  out.programarLista = $("yp-list").children.length === 8 && $("yp-list").querySelectorAll("input:checked").length === 6
+    && $("yp-go").textContent === "Programar 6 shorts" && $("yp-list").querySelector(".when").textContent.length > 4;
+  $("yp-list").querySelector("input").click();
+  out.programarQuita = $("yp-go").textContent === "Programar 5 shorts";
+  document.querySelector('.yp-quick [data-every="12"]').click();
+  out.programarRitmo = $("yp-unit").value === "1" && $("yp-every").value === "12";
+  closeYtPlan();
+  // Editor: elegir la parte arrastrando sobre las palabras.
+  ED.mode = "retoque";
+  ED.rt = { id: "x", words: ["hola", "esto", "es", "una", "prueba"].map((text, i) => ({ text, start: i, end: i + 0.8 })), blocks: [], now: -1 };
+  ED.sel = [0, 1];
+  edPaintWords();
+  const words = $("ed-words-text").querySelectorAll(".ed-w");
+  out.palabras = !$("ed-words").hidden && words.length === 5 && words[0].classList.contains("in") && !words[2].classList.contains("in");
+  words[1].dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+  words[3].dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+  document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+  out.arrastre = Math.abs(ED.sel[0] - 0.95) < 0.01 && Math.abs(ED.sel[1] - 3.9) < 0.01;
+  ED.mode = "trozos"; ED.rt = null; ED.sel = null;
+  edPaintWords();
+  out.palabrasFuera = $("ed-words").hidden;
+  return out;
+})()`);
+check('plantilla Streamer: facecam arriba y sin video de fondo', nuevo.streamer);
+check('el gancho va en la costura con «Dividido»', nuevo.ganchoAuto);
+check('el gancho se puede poner abajo', nuevo.ganchoAbajo);
+check('se puede apagar el recorte de subtitulos pegados', nuevo.recorte);
+check('los ajustes del modelo local salen solo al elegirlo', nuevo.llmOculto && nuevo.llmLocal);
+check('programar varios: se eligen cuales, con su fecha', nuevo.programarLista && nuevo.programarQuita && nuevo.programarRitmo);
+check('el editor ensena las palabras y marca la parte elegida', nuevo.palabras && nuevo.palabrasFuera);
+check('arrastrar sobre las palabras elige la parte', nuevo.arrastre);
+
 // ------------------------------------------------------------ lo que se envia al servidor
 const sent = await run(`(() => {
   document.querySelector('input[name="comp"][value="center"]').click();

@@ -81,7 +81,7 @@ enum Kind {
 
 /// La lista es cerrada a proposito: el navegador no decide que ajuste del
 /// pipeline se cambia, solo elige entre estos.
-const STYLE_FIELDS: [(&str, &str, Kind); 45] = [
+const STYLE_FIELDS: [(&str, &str, Kind); 52] = [
     ("font_name", "subtitles.font_name", Kind::Text),
     ("font_size", "subtitles.font_size", Kind::Int),
     ("color_active", "subtitles.color_active", Kind::Color),
@@ -95,7 +95,7 @@ const STYLE_FIELDS: [(&str, &str, Kind); 45] = [
     ("refine", "transcribe.refine_model", Kind::Model),
     ("vocab", "transcribe.initial_prompt", Kind::Long),
     ("corrections", "transcribe.corrections", Kind::Long),
-    ("layout_mode", "layout.mode", Kind::Choice(&["stack", "full", "fit", "center", "duo"])),
+    ("layout_mode", "layout.mode", Kind::Choice(&["stack", "full", "fit", "center", "duo", "stream"])),
     ("color_second", "subtitles.color_second", Kind::Color),
     ("translate", "subtitles.translate_to", Kind::Choice(&["", "en", "es", "fr", "pt", "de", "it"])),
     ("top_ratio", "layout.top_ratio", Kind::Ratio),
@@ -127,6 +127,13 @@ const STYLE_FIELDS: [(&str, &str, Kind); 45] = [
     ("bg_dim", "background.dim", Kind::Float(0.0, 0.6)),
     ("endcard", "end_card.enabled", Kind::Flag),
     ("endcard_text", "end_card.text", Kind::Text),
+    ("hook_pos", "hook.position", Kind::Choice(&["auto", "top", "middle", "bottom"])),
+    ("hook_color", "hook.color", Kind::Color),
+    ("hook_time", "hook.duration", Kind::Float(1.5, 8.0)),
+    ("trim_burned", "subtitles.trim_burned", Kind::Flag),
+    ("llm_provider", "llm.provider", Kind::Choice(&["claude", "local"])),
+    ("llm_url", "llm.local_url", Kind::Text),
+    ("llm_model", "llm.local_model", Kind::Text),
 ];
 
 /// Navegadores de los que yt-dlp sabe leer las cookies.
@@ -1591,6 +1598,14 @@ fn handle_post(app: &Arc<App>, request: &Request, stream: &mut TcpStream) {
         "/api/plan/save" => save_plan(app, &body),
         "/api/plan/render" => render_plan(app, &body),
         "/api/title" => (200, probe_title(body["url"].as_str().unwrap_or(""), &app.titles)),
+        // Para «Probar» en Ajustes: que modelos tiene el servidor local.
+        "/api/llm/models" => match body["url"].as_str().map(str::trim).filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
+            None => (400, json!({"ok": false, "error": "La dirección tiene que empezar por http://"})),
+            Some(url) => match crate::llm::local_models(url) {
+                Ok(models) => (200, json!({"ok": true, "models": models})),
+                Err(error) => (400, json!({"ok": false, "error": error})),
+            },
+        },
         "/api/update/check" => {
             app.start_update_check();
             (200, json!({"ok": true}))
@@ -1634,7 +1649,7 @@ fn run_form(app: &Arc<App>, mut form: Value) -> (u16, Value) {
     // El fondo solo hace falta si la composicion lo usa, y para preparar el
     // podcast (elegir a mano) todavia no.
     let layout = form["style"]["layout_mode"].as_str().unwrap_or("stack");
-    if !truthy(&form["background"]) && !matches!(layout, "full" | "fit" | "duo") && !truthy(&form["prepare"]) {
+    if !truthy(&form["background"]) && !matches!(layout, "full" | "fit" | "duo" | "stream") && !truthy(&form["prepare"]) {
         return (400, json!({"ok": false, "error": "Falta el vídeo de fondo: pega un enlace o elige un archivo, o cambia la composición a «Solo el pódcast»."}));
     }
     if truthy(&form["review"]) {
@@ -3053,6 +3068,25 @@ la guapa=La Guapa"}));
         b.job.stop();
         assert!(wait_for_status(&b.job, "stopped", Duration::from_secs(5)));
         assert!(app.start_update_install().is_ok(), "sin trabajo en marcha si se puede");
+    }
+
+    #[test]
+    fn los_ajustes_nuevos_llegan_al_pipeline_y_se_filtran() {
+        let pares: Map<String, Value> = style_pairs(&json!({"style": {
+            "layout_mode": "stream", "hook_pos": "middle", "hook_color": "#ff00aa", "hook_time": "20",
+            "trim_burned": "false", "llm_provider": "local", "llm_url": "http://localhost:1234/v1", "llm_model": "qwen2.5:7b",
+        }}))
+        .into_iter()
+        .collect();
+        assert_eq!(pares["layout.mode"], "stream");
+        assert_eq!(pares["hook.position"], "middle");
+        assert_eq!(pares["hook.color"], "#FF00AA");
+        assert_eq!(pares["hook.duration"], json!(8.0), "se acota");
+        assert_eq!(pares["subtitles.trim_burned"], json!(false));
+        assert_eq!((pares["llm.provider"].clone(), pares["llm.local_url"].clone()), (json!("local"), json!("http://localhost:1234/v1")));
+        assert_eq!(pares["llm.local_model"], "qwen2.5:7b");
+        let malos: Map<String, Value> = style_pairs(&json!({"style": {"hook_pos": "fuera", "llm_provider": "openai"}})).into_iter().collect();
+        assert!(malos.is_empty(), "{malos:?}");
     }
 
     #[test]

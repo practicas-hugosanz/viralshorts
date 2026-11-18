@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod audio_energy;
+pub mod burned;
 pub mod channels;
 pub mod config;
 pub mod context;

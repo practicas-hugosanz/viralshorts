@@ -109,8 +109,8 @@ fn cache_path(video: &Path, start: f64, duration: f64, cfg: &ReframeConfig, cach
         }
     };
     let signature = [
-        // v2: guarda tambien las dos personas y quien habla (pantalla partida).
-        "yunet-ort-2".to_string(),
+        // v3: cambios de plano, dos personas por plano y la facecam.
+        "yunet-ort-3".to_string(),
         identity,
         format!("{:.2}", start),
         format!("{:.2}", duration),
@@ -140,6 +140,11 @@ fn read_cache(path: Option<&Path>) -> Option<Track> {
         .as_array()
         .map(|list| list.iter().filter_map(|p| Some((p[0].as_f64()?, p[1].as_u64()? as u8))).collect())
         .unwrap_or_default();
+    track.duo_spans = data["planos_duo"]
+        .as_array()
+        .map(|list| list.iter().filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?, p[2].as_f64()?, p[3].as_f64()?))).collect())
+        .unwrap_or_default();
+    track.cam = data["facecam"].as_array().and_then(|c| Some((c.first()?.as_f64()?, c.get(1)?.as_f64()?, c.get(2)?.as_f64()?, c.get(3)?.as_f64()?)));
     Some(track)
 }
 
@@ -154,6 +159,8 @@ fn write_cache(path: Option<&Path>, track: Option<&Track>) {
             "deteccion": (t.detection_ratio * 10000.0).round() / 10000.0,
             "duo": t.duo.map(|(a, b)| json!([a, b])),
             "hablan": t.speakers.iter().map(|(time, who)| json!([(time * 1000.0).round() / 1000.0, who])).collect::<Vec<_>>(),
+            "planos_duo": t.duo_spans.iter().map(|(a, b, l, r)| json!([a, b, l, r])).collect::<Vec<_>>(),
+            "facecam": t.cam.map(|(x, y, w, h)| json!([x, y, w, h])),
         }),
     };
     if let Some(parent) = path.parent() {
@@ -210,7 +217,172 @@ pub fn track_faces(video: &Path, start: f64, duration: f64, cfg: &ReframeConfig,
     };
 
     let samples = sample(frames, &mut detector, cfg.sample_interval);
-    track_from_samples(samples, cfg, energy, start, cache.as_deref())
+    let scenes = SceneInfo { cuts: scene_cuts(video, start, duration), frame: Some((det_w, det_h)) };
+    if !scenes.cuts.is_empty() {
+        log::info!("{} corte(s) de camara en el clip.", scenes.cuts.len());
+    }
+    track_from_samples(samples, cfg, energy, start, cache.as_deref(), &scenes)
+}
+
+/// Lo que se sabe del clip ademas de las caras.
+#[derive(Debug, Clone, Default)]
+pub struct SceneInfo {
+    /// Instantes (segundos del clip) en que cambia el plano.
+    pub cuts: Vec<f64>,
+    /// Tamano de los fotogramas de deteccion, para medir la facecam.
+    pub frame: Option<(usize, usize)>,
+}
+
+/// Un plano tiene que durar al menos esto para contar como plano: los
+/// destellos y fundidos dan "cambios" pegados unos a otros.
+const MIN_SCENE: f64 = 1.0;
+
+/// Cambios de plano del tramo, con el detector de escenas de ffmpeg sobre una
+/// copia diminuta (va a mas de 30 veces tiempo real). Si falla, ninguno.
+pub fn scene_cuts(video: &Path, start: f64, duration: f64) -> Vec<f64> {
+    let output = command("ffmpeg")
+        .args(["-hide_banner", "-nostdin", "-ss", &format!("{start:.3}"), "-t", &format!("{duration:.3}"), "-i"])
+        .arg(video)
+        .args(["-an", "-sn", "-vf", "scale=160:-2,scdet=threshold=10", "-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
+    match output {
+        Ok(out) => parse_scene_cuts(&String::from_utf8_lossy(&out.stderr), duration),
+        Err(error) => {
+            log::debug!("Sin deteccion de planos ({error}).");
+            Vec::new()
+        }
+    }
+}
+
+/// Los `lavfi.scd.time` del registro de ffmpeg, sin cambios pegados al
+/// principio, al final ni entre si.
+pub fn parse_scene_cuts(log: &str, duration: f64) -> Vec<f64> {
+    let mut cuts: Vec<f64> = Vec::new();
+    for piece in log.split("lavfi.scd.time:").skip(1) {
+        let number: String = piece.trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        let Ok(t) = number.parse::<f64>() else { continue };
+        if t < MIN_SCENE || t > duration - MIN_SCENE {
+            continue;
+        }
+        if cuts.last().is_some_and(|last| t - last < MIN_SCENE) {
+            continue;
+        }
+        cuts.push(t);
+    }
+    cuts
+}
+
+/// Los planos como tramos [desde, hasta) que cubren todo el clip.
+fn scene_bounds(cuts: &[f64], end: f64) -> Vec<(f64, f64)> {
+    let mut edges = vec![0.0];
+    edges.extend(cuts.iter().copied().filter(|t| *t > 0.0 && *t < end));
+    edges.push(end.max(0.0));
+    edges.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+/// Dos personas en plano, decidido plano a plano. Si todos los planos con
+/// caras lo son (y en el mismo sitio) vale para el clip entero, como siempre;
+/// si solo algunos, se devuelven esos tramos.
+fn duo_by_scene(samples: &[(f64, Vec<Face>)], bounds: &[(f64, f64)], cfg: &ReframeConfig) -> (Option<(f64, f64)>, Vec<(f64, f64, f64, f64)>) {
+    let whole = || duo_positions(samples).filter(|&(left, right)| both_alive(samples, left, right, cfg));
+    if bounds.len() <= 1 {
+        return (whole(), Vec::new());
+    }
+    let mut verdicts: Vec<((f64, f64), Option<(f64, f64)>)> = Vec::new();
+    for &(a, b) in bounds {
+        let scene: Vec<(f64, Vec<Face>)> = samples.iter().filter(|(t, _)| *t >= a && *t < b).cloned().collect();
+        if scene.iter().filter(|(_, faces)| !faces.is_empty()).count() < 3 {
+            continue; // demasiado corto para decidir: manda lo de alrededor
+        }
+        let duo = duo_positions(&scene).filter(|&(left, right)| both_alive(&scene, left, right, cfg));
+        verdicts.push(((a, b), duo));
+    }
+    let duos: Vec<(f64, f64)> = verdicts.iter().filter_map(|(_, d)| *d).collect();
+    if duos.is_empty() {
+        return (None, Vec::new());
+    }
+    if duos.len() == verdicts.len() {
+        let left = median(&duos.iter().map(|d| d.0).collect::<Vec<_>>());
+        let right = median(&duos.iter().map(|d| d.1).collect::<Vec<_>>());
+        if duos.iter().all(|d| (d.0 - left).abs() < 0.1 && (d.1 - right).abs() < 0.1) {
+            return (Some((left, right)), Vec::new());
+        }
+    }
+    let mut spans: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for ((a, b), duo) in verdicts {
+        let Some((left, right)) = duo else { continue };
+        match spans.last_mut() {
+            Some(last) if (last.1 - a).abs() < 1e-6 && (last.2 - left).abs() < 0.05 && (last.3 - right).abs() < 0.05 => last.1 = b,
+            _ => spans.push((a, b, left, right)),
+        }
+    }
+    (None, spans)
+}
+
+/// Trayectoria suavizada plano a plano: en un cambio de plano el encuadre salta
+/// con el corte en vez de cruzar la pantalla deslizandose.
+fn keyframes_by_scene(filled: &[(f64, f64)], bounds: &[(f64, f64)], cfg: &ReframeConfig) -> Vec<(f64, f64)> {
+    let limit = cfg.max_keyframes.max(1) as usize;
+    if bounds.len() <= 1 {
+        return to_keyframes(&smooth(filled, cfg.smoothing_window, cfg.sample_interval), cfg.deadzone, limit);
+    }
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for &(a, b) in bounds {
+        let scene: Vec<(f64, f64)> = filled.iter().copied().filter(|(t, _)| *t >= a && *t < b).collect();
+        if scene.is_empty() {
+            continue;
+        }
+        let share = ((limit * scene.len()) / filled.len().max(1)).max(2);
+        let keys = to_keyframes(&smooth(&scene, cfg.smoothing_window, cfg.sample_interval), cfg.deadzone, share);
+        if let Some(&(_, last)) = out.last() {
+            // Hasta el corte se queda donde estaba; en el corte, salta.
+            let hold = a - 0.04;
+            if out.last().is_some_and(|(t, _)| *t < hold) {
+                out.push((hold, last));
+            }
+            if keys[0].0 > a {
+                out.push((a, keys[0].1));
+            }
+        }
+        for key in keys {
+            if out.last().is_none_or(|(t, _)| key.0 > *t + 1e-6) {
+                out.push(key);
+            }
+        }
+    }
+    out
+}
+
+/// La facecam de un directo: la cara que sale en el mismo sitio en casi todas
+/// las muestras. (centro x, centro y, ancho, alto), normalizado.
+pub fn facecam(samples: &[(f64, Vec<Face>)], frame: (usize, usize)) -> Option<(f64, f64, f64, f64)> {
+    let (fw, fh) = (frame.0.max(1) as f64, frame.1.max(1) as f64);
+    let norm = |f: &Face| {
+        let (x, y, w, h) = f.box_;
+        ((x as f64 + w as f64 / 2.0) / fw, (y as f64 + h as f64 / 2.0) / fh, w as f64 / fw, h as f64 / fh)
+    };
+    let key = |b: (f64, f64, f64, f64)| ((b.0 / 0.08).round() as i64, (b.1 / 0.08).round() as i64);
+    let mut counts: HashMap<(i64, i64), Vec<(f64, f64, f64, f64)>> = HashMap::new();
+    for (_, faces) in samples {
+        let mut seen = Vec::new();
+        for face in faces {
+            let b = norm(face);
+            let k = key(b);
+            if !seen.contains(&k) {
+                seen.push(k);
+                counts.entry(k).or_default().push(b);
+            }
+        }
+    }
+    let (_, boxes) = counts.into_iter().max_by_key(|(_, list)| list.len())?;
+    if (boxes.len() as f64) < samples.len() as f64 * 0.3 {
+        return None;
+    }
+    let pick = |f: fn(&(f64, f64, f64, f64)) -> f64| median(&boxes.iter().map(f).collect::<Vec<_>>());
+    Some((pick(|b| b.0), pick(|b| b.1), pick(|b| b.2), pick(|b| b.3)))
 }
 
 /// Todo lo que viene despues de detectar: sin caras reales no hay nada que
@@ -221,6 +393,7 @@ pub fn track_from_samples(
     energy: Option<&EnergyTrack>,
     clip_start: f64,
     cache: Option<&Path>,
+    scenes: &SceneInfo,
 ) -> Option<Track> {
     if samples.is_empty() {
         log::info!("No se detecto ninguna cara; se usara recorte centrado.");
@@ -230,7 +403,10 @@ pub fn track_from_samples(
 
     // La pantalla partida se busca ANTES de quitar las caras quietas: quien
     // escucha se mueve menos que quien habla y el filtro se lo llevaria.
-    let duo = duo_positions(&samples).filter(|&(left, right)| both_alive(&samples, left, right, cfg));
+    let end = samples.last().map_or(0.0, |(t, _)| *t) + cfg.sample_interval;
+    let bounds = scene_bounds(&scenes.cuts, end);
+    let (duo, duo_spans) = duo_by_scene(&samples, &bounds, cfg);
+    let cam = scenes.frame.and_then(|frame| facecam(&samples, frame));
     let speakers = duo
         .and_then(|(left, right)| speaker_centres(&samples, cfg, energy, clip_start).map(|talk| speaker_timeline(&talk, left, right)))
         .unwrap_or_default();
@@ -244,10 +420,11 @@ pub fn track_from_samples(
         return None;
     };
 
-    let smoothed = smooth(&filled, cfg.smoothing_window, cfg.sample_interval);
-    let mut track = Track::new(to_keyframes(&smoothed, cfg.deadzone, cfg.max_keyframes.max(1) as usize), ratio);
+    let mut track = Track::new(keyframes_by_scene(&filled, &bounds, cfg), ratio);
     track.duo = duo;
     track.speakers = speakers;
+    track.duo_spans = duo_spans;
+    track.cam = cam;
 
     if !track.is_useful() {
         log::info!("Deteccion poco fiable ({:.0}% de las muestras); se usara recorte centrado.", ratio * 100.0);
@@ -1146,7 +1323,7 @@ mod tests {
     fn de_las_muestras_a_la_trayectoria() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("t.json");
-        let track = track_from_samples(conversacion(), &cfg(), None, 0.0, Some(&cache)).unwrap();
+        let track = track_from_samples(conversacion(), &cfg(), None, 0.0, Some(&cache), &SceneInfo::default()).unwrap();
         assert_eq!(track.detection_ratio, 1.0);
         assert!(track.points.len() >= 2 && track.points.first().unwrap().1 < 0.4 && track.points.last().unwrap().1 > 0.6);
         assert!(track.points.windows(2).all(|w| w[0].0 < w[1].0));
@@ -1157,13 +1334,13 @@ mod tests {
     fn sin_caras_o_con_muy_pocas_se_recorta_por_el_centro_y_queda_anotado() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("vacio.json");
-        assert!(track_from_samples(muestras(10, |_| vec![]), &cfg(), None, 0.0, Some(&cache)).is_none());
+        assert!(track_from_samples(muestras(10, |_| vec![]), &cfg(), None, 0.0, Some(&cache), &SceneInfo::default()).is_none());
         assert!(read_cache(Some(&cache)).unwrap().points.is_empty(), "tambien se recuerda que no habia caras");
-        assert!(track_from_samples(vec![], &cfg(), None, 0.0, None).is_none());
+        assert!(track_from_samples(vec![], &cfg(), None, 0.0, None, &SceneInfo::default()).is_none());
 
         // Una cara en 1 de cada 10 muestras no es fiable.
         let rala = muestras(40, |i| if i == 5 { vec![cara(0.5, 0.0, 3.0)] } else { vec![] });
-        assert!(track_from_samples(rala, &cfg(), None, 0.0, None).is_none());
+        assert!(track_from_samples(rala, &cfg(), None, 0.0, None, &SceneInfo::default()).is_none());
     }
 
     // -- fotogramas -----------------------------------------------------------------------
@@ -1295,6 +1472,71 @@ mod tests {
         assert_ne!(a, cache_path(&video, 10.0, 30.0, &ReframeConfig { deadzone: 0.1, ..cfg() }, Some(dir.path())).unwrap());
         assert!(cache_path(&video, 10.0, 30.0, &cfg(), None).is_none());
         assert!(cache_path(&dir.path().join("no_existe.mp4"), 0.0, 1.0, &cfg(), Some(dir.path())).is_none());
+    }
+
+    #[test]
+    fn los_cambios_de_plano_salen_del_registro_de_ffmpeg() {
+        let registro = "frame= 607 ...\r[Parsed_scdet_1 @ 0x1] lavfi.scd.score: 14.012, lavfi.scd.time: 12.933333\n\
+                        [Parsed_scdet_1 @ 0x1] lavfi.scd.score: 30.1, lavfi.scd.time: 13.4\n\
+                        [Parsed_scdet_1 @ 0x1] lavfi.scd.score: 22.0, lavfi.scd.time: 0.3\n\
+                        [Parsed_scdet_1 @ 0x1] lavfi.scd.score: 25.0, lavfi.scd.time: 20.5\n\
+                        [Parsed_scdet_1 @ 0x1] lavfi.scd.score: 25.0, lavfi.scd.time: 29.6\n";
+        // Fuera: uno pegado al anterior, uno al principio y otro al final.
+        assert_eq!(parse_scene_cuts(registro, 30.0), vec![12.933333, 20.5]);
+        assert!(parse_scene_cuts("sin nada", 30.0).is_empty());
+        assert_eq!(scene_bounds(&[10.0], 20.0), vec![(0.0, 10.0), (10.0, 20.0)]);
+        assert_eq!(scene_bounds(&[], 20.0), vec![(0.0, 20.0)]);
+    }
+
+    #[test]
+    fn en_un_cambio_de_plano_el_encuadre_salta_en_vez_de_deslizarse() {
+        // Primer plano de una persona a la izquierda; en el segundo 10 corta a otra a la derecha.
+        let datos = muestras(40, |i| vec![if i < 20 { cara(0.25, 0.0, 3.0) } else { cara(0.75, 0.0, 3.0) }]);
+        let escenas = SceneInfo { cuts: vec![10.0], frame: None };
+        let pista = track_from_samples(datos.clone(), &cfg(), None, 0.0, None, &escenas).unwrap();
+        let en = |t: f64| {
+            let p = &pista.points;
+            let i = p.iter().rposition(|(at, _)| *at <= t).unwrap_or(0);
+            if i + 1 >= p.len() { p[i].1 } else { p[i].1 + (p[i + 1].1 - p[i].1) * (t - p[i].0) / (p[i + 1].0 - p[i].0) }
+        };
+        assert!((en(9.9) - 0.25).abs() < 0.02, "antes del corte sigue en la primera: {:?}", pista.points);
+        assert!((en(10.0) - 0.75).abs() < 0.02, "justo en el corte ya esta en la segunda: {:?}", pista.points);
+        // Sin el corte, la media movil cruzaba la pantalla poco a poco.
+        let deslizada = track_from_samples(datos, &cfg(), None, 0.0, None, &SceneInfo::default()).unwrap();
+        assert!(deslizada.points.iter().any(|(_, cx)| *cx > 0.3 && *cx < 0.7), "{:?}", deslizada.points);
+    }
+
+    #[test]
+    fn la_pantalla_partida_se_decide_plano_a_plano() {
+        // Plano abierto de dos (0-10 s), primer plano de una (10-20 s), otra vez los dos (20-30 s).
+        let datos = muestras(60, |i| {
+            let t = i as f64 * 0.5;
+            if (10.0..20.0).contains(&t) { vec![cara(0.5, 4.0, 3.0)] } else { vec![cara(0.3, 4.0, 3.0), cara(0.72, 1.0, 3.0)] }
+        });
+        let escenas = SceneInfo { cuts: vec![10.0, 20.0], frame: None };
+        let pista = track_from_samples(datos.clone(), &cfg(), None, 0.0, None, &escenas).unwrap();
+        assert_eq!(pista.duo, None, "no vale para el clip entero");
+        assert_eq!(pista.duo_spans.len(), 2, "{:?}", pista.duo_spans);
+        assert_eq!((pista.duo_spans[0].0, pista.duo_spans[0].1), (0.0, 10.0));
+        assert_eq!((pista.duo_spans[1].0, pista.duo_spans[1].1), (20.0, 30.0));
+        assert!((pista.duo_spans[0].2 - 0.3).abs() < 0.02 && (pista.duo_spans[0].3 - 0.72).abs() < 0.02);
+        // Sin cortes detectados todo sigue como antes.
+        let siempre = muestras(30, |_| vec![cara(0.3, 4.0, 3.0), cara(0.72, 1.0, 3.0)]);
+        let pista = track_from_samples(siempre, &cfg(), None, 0.0, None, &SceneInfo::default()).unwrap();
+        assert!(pista.duo.is_some() && pista.duo_spans.is_empty());
+    }
+
+    #[test]
+    fn la_facecam_es_la_cara_que_no_se_mueve_de_su_esquina() {
+        // La facecam abajo a la derecha en todas las muestras; caras del juego que van y vienen.
+        let cam = Face { cx: 0.85, area: 1600.0, box_: (388, 200, 40, 40), motion: 2.0, mouth: 1.0 };
+        let datos = muestras(20, |i| if i % 3 == 0 { vec![cam.clone(), cara(0.2 + i as f64 * 0.02, 0.0, 5.0)] } else { vec![cam.clone()] });
+        let (x, y, w, h) = facecam(&datos, (480, 270)).unwrap();
+        assert!((x - 408.0 / 480.0).abs() < 1e-6 && (y - 220.0 / 270.0).abs() < 1e-6, "{x} {y}");
+        assert!((w - 40.0 / 480.0).abs() < 1e-6 && (h - 40.0 / 270.0).abs() < 1e-6);
+        // Una cara que aparece de vez en cuando no es una facecam.
+        let suelta = muestras(20, |i| if i == 3 { vec![cam.clone()] } else { vec![] });
+        assert!(facecam(&suelta, (480, 270)).is_none());
     }
 
     #[test]

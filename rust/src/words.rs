@@ -57,11 +57,20 @@ pub struct Track {
     /// Quien habla desde cada instante (t relativo al clip, 0 izquierda / 1 derecha).
     #[serde(default)]
     pub speakers: Vec<(f64, u8)>,
+    /// Cuando el clip cambia de camara: los planos en los que salen dos
+    /// personas a la vez (desde, hasta, izquierda, derecha), en segundos del
+    /// clip antes de quitar silencios. En el resto va una sola persona.
+    #[serde(default)]
+    pub duo_spans: Vec<(f64, f64, f64, f64)>,
+    /// La cara que esta siempre en el mismo sitio (la facecam de un directo):
+    /// centro x, centro y, ancho y alto, normalizados al fotograma.
+    #[serde(default)]
+    pub cam: Option<(f64, f64, f64, f64)>,
 }
 
 impl Track {
     pub fn new(points: Vec<(f64, f64)>, detection_ratio: f64) -> Self {
-        Self { points, detection_ratio, duo: None, speakers: Vec::new() }
+        Self { points, detection_ratio, duo: None, speakers: Vec::new(), duo_spans: Vec::new(), cam: None }
     }
 
     /// Quien habla en el instante `t` (segundos del clip, antes de quitar silencios).

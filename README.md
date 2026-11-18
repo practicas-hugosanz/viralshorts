@@ -33,19 +33,22 @@
 - Preselección por *most replayed* de YouTube y energía del audio: solo se transcribe lo que importa, así un pódcast de 3 horas no tarda 3 horas.
 - Empieza donde empieza el tema, no a media frase.
 - **Elegir yo los momentos**: el pódcast entero en una línea de tiempo, como en un editor de vídeo; marcas dónde empieza y acaba cada trozo, lo seleccionas y cada trozo es un short.
-- Funciona **sin cuenta y sin IA de pago**; con una clave de Claude los textos están redactados en vez de extraídos.
+- Funciona **sin cuenta y sin IA de pago**; con una clave de Claude, o con un modelo en tu ordenador (Ollama o LM Studio), los textos están redactados en vez de extraídos.
 
 **Montar bien**
-- Reencuadre que sigue la cara de quien habla y recorte de silencios.
+- Reencuadre que sigue la cara de quien habla, salta con los cambios de plano, y recorte de silencios.
+- **Quita los subtítulos que ya trae el vídeo** recortando esa franja, para que no salgan dos capas de texto.
 - Subtítulos palabra a palabra con la palabra activa resaltada, y las palabrotas tapadas si quieres.
 - Aceleración por tarjeta gráfica (NVIDIA, Intel o AMD) cuando la hay, también para **transcribir**: con una AMD RX 6600 va de 2,8 a 4,9 veces más rápido que con el procesador.
-- **Dos personas en pantalla partida**: si salen las dos a la vez, una arriba y otra abajo, y la palabra que suena va del color de quien la dice.
+- **Dos personas en pantalla partida**: en los planos donde salen las dos, una arriba y otra abajo, y la palabra que suena va del color de quien la dice.
+- **Streamer**: la facecam arriba y la partida abajo, del mismo directo.
 
 **Hacerlo tuyo**
 - **Composición**: dividido (con el reparto que quieras), solo el pódcast a pantalla completa, encajado entero sobre una copia difuminada, o el pódcast en una franja sobre el fondo.
 - **Cinco estilos de subtítulos**: Clásico, Caja, Rotulador, Neón y Sobrio.
 - **Tu marca**: logo y usuario del canal en la esquina que prefieras.
 - **Formatos** 9:16, 4:5 y 1:1, **efectos de sonido** (whoosh y pitido de censura), **portada con el gancho**, **pantalla final** y **fondo** variable (punto, velocidad, desenfoque).
+- **Gancho** que se coloca solo donde no tapa caras ni subtítulos, o donde digas, con su color y duración.
 - **Kits de marca**: logo, usuario y estilo guardados para aplicarlos con un clic.
 - **Música de fondo** que baja sola cuando habla alguien, y una **barra de progreso** sobre el vídeo.
 - **Retocar un short ya hecho**: desde «Mis shorts», corrige el texto de los subtítulos, recórtalo, cámbiale el estilo, el título o el gancho, y se rehace solo ese short en segundos, sin volver a transcribir.
@@ -59,7 +62,7 @@
 **Cómodo de usar**
 - Aplicación de escritorio con instalador, sin consola ni ficheros `.bat`.
 - Transcripción en directo mientras trabaja, cola de trabajos que puedes reordenar y biblioteca de todos tus shorts con búsqueda.
-- **Sube a YouTube Shorts** con un clic, con su título, texto y hashtags (privado, oculto o público), o prográmalos para que se publiquen solos.
+- **Sube a YouTube Shorts** con un clic, con su título, texto y hashtags (privado, oculto o público), o prográmalos para que se publiquen solos, varios a la vez y a tu ritmo.
 - **Sigue canales**: cuando publican un episodio nuevo, se pone en la cola solo.
 - Borra el vídeo descargado al terminar para no llenar el disco.
 - Se actualiza sola desde GitHub.
@@ -100,7 +103,7 @@
 
 ## ¿Hace falta Claude?
 
-No. Elegir los momentos funciona sin él, y los títulos, ganchos y hashtags se generan a partir de la mejor frase que ya dice el invitado. Con una clave de la API de Anthropic en la variable `ANTHROPIC_API_KEY`, esos textos se redactan en vez de recortarse, y se nota.
+No. Elegir los momentos funciona sin él, y los títulos, ganchos y hashtags se generan a partir de la mejor frase que ya dice el invitado. Con una clave de la API de Anthropic en la variable `ANTHROPIC_API_KEY`, esos textos se redactan en vez de recortarse, y se nota. Si prefieres no pagar ni depender de internet, en **Ajustes → Elegir los momentos → Qué IA** puedes usar un modelo en tu ordenador con [Ollama](https://ollama.com) o LM Studio: más lento y algo peor, pero gratis.
 
 ## Actualizaciones
 
@@ -125,6 +128,16 @@ Cualquier ajuste se puede cambiar sin tocar el YAML: `--set subtitles.style=mark
 
 Cada versión publicada tiene aquí su entrada (`install\publicar.ps1` no deja
 publicar una versión sin ella). Lo más reciente, primero.
+
+### 1.11.0 (2026-11-19)
+
+- **Plantilla Streamer**: busca la facecam (la cara que no se mueve de su esquina) y la pone arriba, con la partida abajo. Si en un clip no hay facecam, sale el directo entero, encajado.
+- **El encuadre sigue los cambios de plano**: cuando el vídeo corta de cámara, el encuadre salta con el corte en vez de cruzar la pantalla. Con «Dos personas», la pantalla partida sale solo en los planos donde están las dos; en el resto va a pantalla completa quien sale.
+- **Quita los subtítulos que ya trae el vídeo**: si el original lleva subtítulos pegados abajo, se recorta esa franja para que no salgan dos capas de texto. Solo si los detecta con claridad; se puede apagar.
+- **El gancho se coloca solo** donde no tapa caras ni subtítulos, o donde digas (arriba, en medio o abajo), con su color y el tiempo que se ve.
+- **IA en tu ordenador**: en Ajustes puedes usar un modelo local con Ollama o LM Studio en vez de Claude, gratis y sin conexión. Botón «Probar» para ver si contesta y qué modelos tiene.
+- **Editor con lo que se dice**: al retocar un short, arrastra sobre las palabras para elegir la parte; un clic va a esa palabra.
+- **Programar varios**: eliges cuáles, ves la fecha de cada uno y hay atajos de ritmo (uno al día, dos al día, cada dos días). Avisa si pasas del límite diario de YouTube.
 
 ### 1.10.1 (2026-11-03)
 

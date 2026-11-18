@@ -212,11 +212,18 @@ pub fn apply_overrides(cfg: &mut Config, args: &Args) -> Result<(), ConfigError>
 
     // Con el podcast a pantalla completa o en una franja no hay costura donde
     // poner la tarjeta de contexto: va arriba.
-    if cfg.layout.mode != "stack" && cfg.layout.mode != "duo" && cfg.title_card.anchor == "center" {
+    if !matches!(cfg.layout.mode.as_str(), "stack" | "duo" | "stream") && cfg.title_card.anchor == "center" {
         cfg.title_card.anchor = "top".into();
     }
-    if !["stack", "full", "fit", "center", "duo"].contains(&cfg.layout.mode.as_str()) {
-        return Err(ConfigError::Invalid(format!("layout.mode '{}' no existe: usa stack, full, fit, center o duo.", cfg.layout.mode)));
+    if !["stack", "full", "fit", "center", "duo", "stream"].contains(&cfg.layout.mode.as_str()) {
+        return Err(ConfigError::Invalid(format!("layout.mode '{}' no existe: usa stack, full, fit, center, duo o stream.", cfg.layout.mode)));
+    }
+    if !["auto", "top", "middle", "bottom"].contains(&cfg.hook.position.as_str()) {
+        return Err(ConfigError::Invalid(format!("hook.position '{}' no existe: usa auto, top, middle o bottom.", cfg.hook.position)));
+    }
+    cfg.hook.top_margin_ratio = hook_top(cfg);
+    if !["claude", "local"].contains(&cfg.llm.provider.as_str()) {
+        return Err(ConfigError::Invalid(format!("llm.provider '{}' no existe: usa claude o local.", cfg.llm.provider)));
     }
     if !["sequence", "random"].contains(&cfg.background.start.as_str()) {
         return Err(ConfigError::Invalid(format!("background.start '{}' no existe: usa sequence o random.", cfg.background.start)));
@@ -667,9 +674,41 @@ fn refine_clips(cfg: &Config, podcast: &Path, duration: f64, clips: &mut [Window
     }
 }
 
+/// Alturas (fraccion del alto, de arriba abajo) donde caen las caras con esta
+/// composicion: el encuadre las pone algo por encima del centro de su panel.
+pub fn face_heights(cfg: &Config) -> Vec<f64> {
+    let ratio = cfg.layout.top_ratio.clamp(0.2, 0.8);
+    let band = (cfg.layout.width as f64 * 9.0 / 16.0) / cfg.layout.height.max(1) as f64;
+    match cfg.layout.mode.as_str() {
+        "full" => vec![0.45],
+        "duo" => vec![0.225, 0.725],
+        "fit" | "center" => vec![0.5 - band / 2.0 + band * 0.45],
+        "stream" => vec![ratio * 0.42],
+        _ if cfg.layout.swap => vec![1.0 - ratio + ratio * 0.45],
+        _ => vec![ratio * 0.45],
+    }
+}
+
+/// Donde empieza el gancho (fraccion del alto desde arriba). En `auto`, de
+/// tres sitios posibles el que queda mas lejos de las caras y de los
+/// subtitulos.
+pub fn hook_top(cfg: &Config) -> f64 {
+    const SPOTS: [(&str, f64); 3] = [("top", 0.06), ("middle", 0.42), ("bottom", 0.74)];
+    if let Some((_, at)) = SPOTS.iter().find(|(name, _)| *name == cfg.hook.position) {
+        return *at;
+    }
+    let mut obstacles = face_heights(cfg);
+    if cfg.subtitles.enabled {
+        obstacles.push(1.0 - cfg.subtitles.vertical_position_ratio - 0.04);
+    }
+    // El gancho mide unas dos lineas: su centro queda un poco por debajo de donde empieza.
+    let room = |at: f64| obstacles.iter().map(|o| (at + 0.04 - o).abs()).fold(f64::MAX, f64::min);
+    SPOTS.iter().map(|(_, at)| *at).fold((0.06, f64::MIN), |best, at| if room(at) > best.1 + 0.02 { (at, room(at)) } else { best }).0
+}
+
 /// La composicion usa el video de fondo (dividido o franja central).
 pub fn layout_needs_background(cfg: &Config) -> bool {
-    !matches!(cfg.layout.mode.as_str(), "full" | "fit" | "duo")
+    !matches!(cfg.layout.mode.as_str(), "full" | "fit" | "duo" | "stream")
 }
 
 /// Los videos de fondo pedidos: uno, o varios separados por | o por lineas.
@@ -1420,7 +1459,23 @@ fn render_one(
         }
     }
     if cfg.layout.mode == "duo" && track.as_ref().and_then(|t| t.duo).is_none() {
-        log::info!("Clip {number}: no hay dos personas en plano a la vez; va con el podcast a pantalla completa.");
+        match track.as_ref().map_or(0, |t| t.duo_spans.len()) {
+            0 => log::info!("Clip {number}: no hay dos personas en plano a la vez; va con el podcast a pantalla completa."),
+            n => log::info!("Clip {number}: pantalla partida en {n} plano(s) de dos; en el resto, una persona a pantalla completa."),
+        }
+    }
+    // Subtitulos que ya trae el video: se recorta su franja. No en un directo,
+    // donde abajo suele ir la facecam, ni si no se ponen los nuestros.
+    let trim_bottom = if cfg.subtitles.enabled && cfg.subtitles.trim_burned && cfg.layout.mode != "stream" {
+        ffmpeg::probe(&podcast.path)
+            .ok()
+            .and_then(|info| crate::burned::detect(&podcast.path, clip.start, clip.duration(), info.display_width(), info.height))
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    if cfg.layout.mode == "stream" && track.as_ref().and_then(|t| t.cam).is_none() {
+        log::info!("Clip {number}: no se ve ninguna facecam; va el directo entero, encajado.");
     }
 
     // 4. Subtitulos + rotulo de gancho.
@@ -1496,6 +1551,7 @@ fn render_one(
         beeps,
         whooshes,
         emojis,
+        trim_bottom,
     };
     render::render(&request, cfg).map_err(|e: FfmpegError| e.to_string())?;
 
@@ -1906,10 +1962,30 @@ C:/c.mp4 "), ["https://youtu.be/x", "b.mp4", "C:/c.mp4"]);
     }
 
     #[test]
+    fn el_gancho_va_donde_no_tapa_caras_ni_subtitulos() {
+        let mut cfg = Config::default();
+        // Pódcast arriba y fondo abajo: la cara en la mitad de arriba y los
+        // subtitulos abajo; el gancho, en la costura.
+        assert_eq!(hook_top(&cfg), 0.42);
+        // A pantalla completa la cara va en medio: el gancho, arriba.
+        cfg.layout.mode = "full".into();
+        assert_eq!(hook_top(&cfg), 0.06);
+        // Lo que se pide a mano manda.
+        cfg.hook.position = "bottom".into();
+        assert_eq!(hook_top(&cfg), 0.74);
+        // Y se aplica al cargar la configuracion.
+        let mut cfg = Config::default();
+        apply_overrides(&mut cfg, &Args::default()).unwrap();
+        assert_eq!(cfg.hook.top_margin_ratio, 0.42);
+        cfg.hook.position = "arriba".into();
+        assert!(apply_overrides(&mut cfg, &Args::default()).is_err());
+    }
+
+    #[test]
     fn solo_las_composiciones_con_fondo_lo_piden() {
         let mut cfg = Config::default();
         assert!(layout_needs_background(&cfg));
-        for (mode, needs) in [("stack", true), ("center", true), ("full", false), ("fit", false), ("duo", false)] {
+        for (mode, needs) in [("stack", true), ("center", true), ("full", false), ("fit", false), ("duo", false), ("stream", false)] {
             cfg.layout.mode = mode.into();
             assert_eq!(layout_needs_background(&cfg), needs, "{mode}");
         }

@@ -45,6 +45,9 @@ pub struct RenderRequest {
     pub whooshes: Vec<f64>,
     /// Emojis encima de los subtitulos.
     pub emojis: Vec<EmojiCue>,
+    /// Parte de abajo del video original (fraccion de su alto) que se quita
+    /// antes de reencuadrar: los subtitulos que ya traia pegados.
+    pub trim_bottom: f64,
 }
 
 /// Lo que el grafo necesita saber de la version de ffmpeg instalada.
@@ -181,8 +184,21 @@ pub fn duo_centres(request: &RenderRequest, cfg: &Config) -> Option<(f64, f64)> 
     (cfg.layout.mode == "duo").then(|| request.track.as_ref().and_then(|t| t.duo)).flatten()
 }
 
+/// Directo con facecam: donde esta la cara de la camara, si se encontro.
+pub fn stream_cam(request: &RenderRequest, cfg: &Config) -> Option<(f64, f64, f64, f64)> {
+    (cfg.layout.mode == "stream").then(|| request.track.as_ref().and_then(|t| t.cam)).flatten()
+}
+
+/// Planos de dos personas cuando el clip cambia de camara y no todos lo son.
+fn duo_spans(request: &RenderRequest, cfg: &Config) -> Vec<(f64, f64, f64, f64)> {
+    if cfg.layout.mode != "duo" || duo_centres(request, cfg).is_some() {
+        return Vec::new();
+    }
+    request.track.as_ref().map(|t| t.duo_spans.clone()).unwrap_or_default()
+}
+
 /// Altos de los dos paneles para ESTE clip: en "duo" sin dos personas en plano
-/// el podcast va a pantalla completa.
+/// el podcast va a pantalla completa (y en "stream" sin facecam, encajado).
 pub fn effective_heights(request: &RenderRequest, cfg: &Config) -> (i64, i64) {
     match (cfg.layout.mode.as_str(), duo_centres(request, cfg)) {
         ("duo", Some(_)) => {
@@ -190,8 +206,36 @@ pub fn effective_heights(request: &RenderRequest, cfg: &Config) -> (i64, i64) {
             (top, cfg.layout.height - top)
         }
         ("duo", None) => (cfg.layout.height, 0),
+        ("stream", _) if stream_cam(request, cfg).is_none() => (cfg.layout.height, 0),
         _ => panel_heights(cfg),
     }
+}
+
+/// Recorte de la facecam en el video original (x, y, ancho, alto, en pixeles):
+/// la cabeza y los hombros, con la proporcion del panel.
+pub fn cam_crop(source: &MediaInfo, cam: (f64, f64, f64, f64), panel_w: i64, panel_h: i64) -> (i64, i64, i64, i64) {
+    let (sw, sh) = (source.display_width() as f64, source.height as f64);
+    let aspect = panel_w as f64 / panel_h.max(1) as f64;
+    let (cx, cy, _, fh) = cam;
+    let mut h = (fh * sh * 3.2).clamp(16.0, sh);
+    let mut w = h * aspect;
+    if w > sw {
+        w = sw;
+        h = w / aspect;
+    }
+    let x = (cx * sw - w / 2.0).clamp(0.0, sw - w);
+    let y = ((cy + fh * 0.35) * sh - h / 2.0).clamp(0.0, sh - h);
+    (even(x as i64), even(y as i64), even(w as i64).max(2), even(h as i64).max(2))
+}
+
+/// Una trayectoria a saltos: en cada tramo, quieta en `value(tramo)`.
+fn stepped_track(spans: &[(f64, f64, f64, f64)], value: impl Fn(&(f64, f64, f64, f64)) -> f64) -> Track {
+    let mut points = Vec::new();
+    for span in spans {
+        points.push((span.0, value(span)));
+        points.push(((span.1 - 0.001).max(span.0), value(span)));
+    }
+    Track::new(points, 1.0)
 }
 
 /// `between(t,a,b)+between(t,c,d)...` para varios tramos.
@@ -231,15 +275,27 @@ pub fn build_graph(
     let width = cfg.layout.width;
     let mut chains: Vec<String> = Vec::new();
 
+    // Sin la franja de subtitulos pegados: todo lo de despues ve un video mas bajo.
+    let trim = if request.trim_bottom > 0.0 { even((podcast_info.height as f64 * request.trim_bottom.min(0.4)) as i64) } else { 0 };
+    let trimmed = MediaInfo { height: podcast_info.height - trim, ..podcast_info.clone() };
+    let podcast_info = &trimmed;
+
     let duo = duo_centres(request, cfg);
+    let spans = duo_spans(request, cfg);
+    let cam = stream_cam(request, cfg);
     let mode = match cfg.layout.mode.as_str() {
         "duo" if duo.is_none() => "full",
+        // Sin facecam a la vista no hay nada que poner arriba: el directo entero.
+        "stream" if cam.is_none() => "fit",
         other => other,
     };
 
     // --- panel superior: el podcast ---------------------------------------
     let mut top = vec!["[0:v]setpts=PTS-STARTPTS".to_string(), format!("fps={fps}")];
     top.extend(square_pixels(podcast_info));
+    if trim > 0 {
+        top.push(format!("crop=iw:ih-{trim}:0:0"));
+    }
     if request.plan.enabled() {
         top.push(format!("select='{}'", select_expr(&request.plan.keeps)));
         top.push("setpts=N/FRAME_RATE/TB".into());
@@ -254,6 +310,37 @@ pub fn build_graph(
             panel.push("setsar=1".into());
             chains.push(format!("[{input}]{}[{output}]", panel.join(",")));
         }
+    } else if !spans.is_empty() {
+        // El clip cambia de camara: en los planos de dos, pantalla partida; en
+        // el resto, una persona a pantalla completa. Se montan las dos versiones
+        // y se pasa de una a otra justo en el corte.
+        let half = even(cfg.layout.height / 2);
+        chains.push(format!("{},split=3[mix_solo][mix_a][mix_b]", top.join(",")));
+        let mut solo = reframe_filters(podcast_info, width, cfg.layout.height, request.track.as_ref(), &request.plan, cfg, options, 1.0);
+        solo.push("setsar=1".into());
+        chains.push(format!("[mix_solo]{}[mix_full]", solo.join(",")));
+        for (input, output, track) in [("mix_a", "mix_top", stepped_track(&spans, |s| s.2)), ("mix_b", "mix_bottom", stepped_track(&spans, |s| s.3))] {
+            let mut panel = reframe_filters(podcast_info, width, half, Some(&track), &request.plan, cfg, options, DUO_TIGHTNESS);
+            panel.push("setsar=1".into());
+            chains.push(format!("[{input}]{}[{output}]", panel.join(",")));
+        }
+        let stack = if cfg.layout.swap { "[mix_bottom][mix_top]" } else { "[mix_top][mix_bottom]" };
+        chains.push(format!("{stack}vstack=inputs=2[mix_duo]"));
+        let shown: Vec<(f64, f64)> = spans.iter().map(|s| (request.plan.remap(s.0), request.plan.remap(s.1))).filter(|(a, b)| b > a).collect();
+        let shown: Vec<&(f64, f64)> = shown.iter().collect();
+        chains.push(format!("[mix_full][mix_duo]overlay=x=0:y=0:enable='{}'[top]", between_any(&shown)));
+    } else if let (Some(cam), "stream") = (cam, mode) {
+        // Directo: la facecam arriba y la partida abajo, las dos del mismo video.
+        chains.push(format!("{},split=2[cam_in][game_in]", top.join(",")));
+        let (x, y, w, h) = cam_crop(podcast_info, cam, width, top_height);
+        let mut face = vec![format!("crop=w={w}:h={h}:x={x}:y={y}")];
+        face.extend(cover(width, top_height));
+        face.push("setsar=1".into());
+        chains.push(format!("[cam_in]{}[top]", face.join(",")));
+        let mut game = vec![center_crop(podcast_info, width, bottom_height)];
+        game.extend(cover(width, bottom_height));
+        game.push("setsar=1".into());
+        chains.push(format!("[game_in]{}[bottom]", game.join(",")));
     } else if mode == "fit" {
         // El video entero, sin recortar nada, sobre una copia suya que llena el
         // fotograma. Se desenfoca en pequeno: a tamano completo es muy lento.
@@ -271,7 +358,7 @@ pub fn build_graph(
     }
 
     // --- panel inferior: el gameplay --------------------------------------
-    if mode != "full" && mode != "duo" && mode != "fit" {
+    if !matches!(mode, "full" | "duo" | "fit" | "stream") {
         let speed = cfg.background.speed.clamp(0.5, 2.0);
         let first = if (speed - 1.0).abs() < 1e-6 { "[1:v]setpts=PTS-STARTPTS".to_string() } else { format!("[1:v]setpts=(PTS-STARTPTS)/{}", fl(speed)) };
         let mut bottom = vec![first, format!("fps={fps}")];
@@ -692,6 +779,7 @@ mod tests {
             beeps: Vec::new(),
             whooshes: Vec::new(),
             emojis: Vec::new(),
+            trim_bottom: 0.0,
         }
     }
 
@@ -715,6 +803,130 @@ mod tests {
         assert_eq!(effective_heights(&sola, &cfg), (1920, 0));
         let grafo = build_graph(&sola, &video(1920, 1080, 1.0), &video(1920, 1080, 1.0), 1920, 0, &cfg, GraphOptions { crop_has_eval: false });
         assert!(grafo.contains("[top]null") && !grafo.contains("duo_a"), "{grafo}");
+    }
+
+    #[test]
+    fn la_pantalla_partida_solo_en_los_planos_de_dos() {
+        let mut cfg = Config::default();
+        cfg.layout.mode = "duo".into();
+        let mut pista = Track::new(vec![(0.0, 0.5), (10.0, 0.5), (20.0, 0.3)], 1.0);
+        pista.duo_spans = vec![(0.0, 10.0, 0.3, 0.7), (20.0, 30.0, 0.32, 0.68)];
+        let peticion = peticion(None, Some(pista), None);
+        assert_eq!(effective_heights(&peticion, &cfg), (1920, 0), "el lienzo es el de pantalla completa");
+        let g = build_graph(&peticion, &video(1920, 1080, 1.0), &video(1920, 1080, 1.0), 1920, 0, &cfg, GraphOptions { crop_has_eval: false });
+        assert!(g.contains("split=3[mix_solo][mix_a][mix_b]"), "{g}");
+        assert!(g.contains("[mix_top][mix_bottom]vstack=inputs=2[mix_duo]"), "{g}");
+        assert!(g.contains("[mix_full][mix_duo]overlay=x=0:y=0:enable='between(t,0.000,10.000)+between(t,20.000,30.000)'[top]"), "{g}");
+        assert!(g.contains("[top]null") && !g.contains("[1:v]"), "{g}");
+        // Con cortes de silencio, los tramos se llevan al reloj del clip montado.
+        let plan = JumpCutPlan { keeps: vec![(0.0, 5.0), (7.0, 30.0)], source_duration: 30.0 };
+        let mut pista = Track::new(vec![(0.0, 0.5), (10.0, 0.5)], 1.0);
+        pista.duo_spans = vec![(20.0, 30.0, 0.3, 0.7)];
+        let g = build_graph(&peticion_plan(plan, pista), &video(1920, 1080, 1.0), &video(1920, 1080, 1.0), 1920, 0, &cfg, GraphOptions { crop_has_eval: false });
+        assert!(g.contains("enable='between(t,18.000,28.000)'"), "{g}");
+    }
+
+    fn peticion_plan(plan: JumpCutPlan, pista: Track) -> RenderRequest {
+        peticion(Some(plan), Some(pista), None)
+    }
+
+    #[test]
+    fn la_franja_de_subtitulos_pegados_se_quita_antes_de_reencuadrar() {
+        let cfg = Config::default();
+        let mut p = peticion(None, None, Some("s.ass"));
+        p.trim_bottom = 0.2;
+        let g = grafo_con_peticion(&cfg, p);
+        assert!(g.contains("fps=30,crop=iw:ih-216:0:0,crop=w="), "{g}");
+        // Y el encuadre se calcula sobre el video ya recortado (864 de alto).
+        assert!(g.contains("crop=w=972:h=864"), "{g}");
+        assert!(!grafo().contains("crop=iw:ih-"));
+    }
+
+    #[test]
+    fn el_directo_pone_la_facecam_arriba_y_la_partida_abajo() {
+        let mut cfg = Config::default();
+        cfg.layout.mode = "stream".into();
+        cfg.layout.top_ratio = 0.4;
+        let mut pista = Track::new(vec![(0.0, 0.85), (5.0, 0.85)], 1.0);
+        pista.cam = Some((0.85, 0.8, 0.06, 0.1));
+        let peticion = peticion(None, Some(pista), Some("s.ass"));
+        assert_eq!(effective_heights(&peticion, &cfg), (768, 1152));
+        let g = build_graph(&peticion, &video(1920, 1080, 1.0), &video(1920, 1080, 1.0), 768, 1152, &cfg, GraphOptions { crop_has_eval: false });
+        assert!(g.contains("split=2[cam_in][game_in]"), "{g}");
+        assert!(g.contains("[top][bottom]vstack=inputs=2"), "{g}");
+        assert!(!g.contains("[1:v]"), "no usa video de fondo: {g}");
+        assert!(g.contains("[game_in]crop=w=1012:h=1080:x=(in_w-1012)/2"), "la partida, centrada: {g}");
+        // Sin facecam: el directo entero, encajado.
+        let sin = peticion_con_pista(Track::new(vec![(0.0, 0.5), (5.0, 0.5)], 1.0));
+        assert_eq!(effective_heights(&sin, &cfg), (1920, 0));
+        let g = build_graph(&sin, &video(1920, 1080, 1.0), &video(1920, 1080, 1.0), 1920, 0, &cfg, GraphOptions { crop_has_eval: false });
+        assert!(g.contains("[fit_front][fit_back]"), "{g}");
+    }
+
+    #[test]
+    fn el_recorte_de_la_facecam_coge_cabeza_y_hombros_sin_salirse() {
+        let fuente = video(1920, 1080, 1.0);
+        let (x, y, w, h) = cam_crop(&fuente, (0.85, 0.8, 0.06, 0.1), 1080, 768);
+        assert!((w as f64 / h as f64 - 1080.0 / 768.0).abs() < 0.02, "{w}x{h}");
+        assert!(h >= 300 && h <= 360, "unas tres caras de alto: {h}");
+        assert!(x >= 0 && y >= 0 && x + w <= 1920 && y + h <= 1080, "{x},{y} {w}x{h}");
+        // En la esquina de abajo a la derecha no se sale del fotograma.
+        let (x, y, w, h) = cam_crop(&fuente, (0.98, 0.97, 0.05, 0.09), 1080, 768);
+        assert!(x + w <= 1920 && y + h <= 1080, "{x},{y} {w}x{h}");
+        // Una cara enorme no pide mas de lo que hay.
+        let (_, _, w, h) = cam_crop(&fuente, (0.5, 0.5, 0.4, 0.8), 1080, 768);
+        assert!(w <= 1920 && h <= 1080);
+    }
+
+    /// Monta de verdad, con el ffmpeg instalado, las composiciones que no se
+    /// pueden comprobar solo mirando el texto del grafo. `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn las_composiciones_se_montan_con_ffmpeg_de_verdad() {
+        let dir = tempfile::tempdir().unwrap();
+        let fuente = dir.path().join("fuente.mp4");
+        let generar: Vec<String> = [
+            "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=6", "-f", "lavfi", "-i", "sine=f=300:d=6",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .chain([fuente.to_string_lossy().into_owned()])
+        .collect();
+        ffmpeg::run(&generar, None, None, "fuente de prueba").unwrap();
+        let casos: Vec<(&str, Box<dyn Fn(&mut Track)>)> = vec![
+            ("duo", Box::new(|t: &mut Track| t.duo_spans = vec![(1.0, 3.0, 0.3, 0.7)])),
+            ("stream", Box::new(|t: &mut Track| t.cam = Some((0.85, 0.8, 0.06, 0.1)))),
+            ("stream", Box::new(|_: &mut Track| {})),
+        ];
+        for (i, (modo, ajustar)) in casos.iter().enumerate() {
+            let mut cfg = Config::default();
+            cfg.layout.mode = modo.to_string();
+            cfg.output.hardware_encoder = String::new();
+            cfg.output.use_nvenc = false;
+            let mut pista = Track::new(vec![(0.0, 0.4), (5.0, 0.6)], 1.0);
+            ajustar(&mut pista);
+            let salida = dir.path().join(format!("short_{i}.mp4"));
+            let peticion = RenderRequest {
+                podcast: fuente.clone(),
+                background: fuente.clone(),
+                start: 0.0,
+                end: 5.0,
+                background_offset: 0.0,
+                plan: JumpCutPlan { keeps: vec![(0.0, 2.0), (2.5, 5.0)], source_duration: 5.0 },
+                track: Some(pista),
+                ass_name: None,
+                output: salida.clone(),
+                work_dir: dir.path().to_path_buf(),
+                beeps: Vec::new(),
+                whooshes: Vec::new(),
+                emojis: Vec::new(),
+                trim_bottom: if i == 0 { 0.2 } else { 0.0 },
+            };
+            render(&peticion, &cfg).unwrap_or_else(|e| panic!("{modo} ({i}): {e}"));
+            let info = ffmpeg::probe(&salida).unwrap();
+            assert_eq!((info.width, info.height), (1080, 1920), "{modo} ({i})");
+        }
     }
 
     #[test]

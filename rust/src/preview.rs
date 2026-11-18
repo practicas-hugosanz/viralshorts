@@ -163,12 +163,21 @@ pub fn render_preview(root: &Path, form: &Value) -> Result<(), String> {
     subtitles::append_handle(&mut content, &cfg.brand, cfg.layout.width, cfg.layout.height, CLIP_SECONDS, &cfg.subtitles, pipeline::logo_size(&cfg));
     subtitles::write_ass(&content, &dir.join("vista.ass")).map_err(|e| e.to_string())?;
 
-    // Sin caras que buscar: en "dos personas" se reparte a ojo.
-    let track = (cfg.layout.mode == "duo").then(|| {
-        let mut track = Track::new(vec![(0.0, 0.5), (1.0, 0.5)], 1.0);
-        track.duo = Some((0.32, 0.68));
-        track
-    });
+    // Sin caras que buscar: en "dos personas" se reparte a ojo, y en un directo
+    // la facecam se supone en la esquina de abajo a la derecha, donde suele ir.
+    let track = match cfg.layout.mode.as_str() {
+        "duo" => {
+            let mut track = Track::new(vec![(0.0, 0.5), (1.0, 0.5)], 1.0);
+            track.duo = Some((0.32, 0.68));
+            Some(track)
+        }
+        "stream" => {
+            let mut track = Track::new(vec![(0.0, 0.85), (1.0, 0.85)], 1.0);
+            track.cam = Some((0.86, 0.78, 0.07, 0.13));
+            Some(track)
+        }
+        _ => None,
+    };
     let output = dir.join("vista.mp4");
     let request = RenderRequest {
         podcast,
@@ -183,6 +192,7 @@ pub fn render_preview(root: &Path, form: &Value) -> Result<(), String> {
         work_dir: dir.clone(),
         beeps: Vec::new(),
         whooshes: Vec::new(),
+        trim_bottom: 0.0,
         emojis: Vec::new(),
     };
     render::render(&request, &cfg).map_err(|e| e.to_string())?;

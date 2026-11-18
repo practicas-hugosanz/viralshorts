@@ -192,6 +192,13 @@ impl Default for ScoringConfig {
 #[serde(default)]
 pub struct LlmConfig {
     pub enabled: bool,
+    /// `claude` (API de Anthropic) o `local`: un modelo en este ordenador con
+    /// la API compatible de OpenAI (Ollama, LM Studio, llama.cpp...).
+    pub provider: String,
+    /// Direccion de esa API, con el /v1 incluido.
+    pub local_url: String,
+    /// Modelo local. Vacio: el primero que tenga cargado el servidor.
+    pub local_model: String,
     pub model: String,
     /// low | medium | high | xhigh | max
     pub effort: String,
@@ -209,6 +216,9 @@ impl Default for LlmConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            provider: "claude".into(),
+            local_url: "http://localhost:11434/v1".into(),
+            local_model: String::new(),
             model: "claude-opus-5-5".into(),
             effort: "medium".into(),
             max_tokens: 16000,
@@ -526,6 +536,9 @@ pub struct SubtitlesConfig {
     pub translate_to: String,
     /// Un emoji encima del bloque cuando se dice una palabra clave.
     pub emojis: bool,
+    /// Si el video original ya trae subtitulos pegados abajo, se recorta esa
+    /// franja para que no salgan dos capas de texto.
+    pub trim_burned: bool,
 }
 
 impl Default for SubtitlesConfig {
@@ -556,6 +569,7 @@ impl Default for SubtitlesConfig {
             speaker_colors: true,
             translate_to: String::new(),
             emojis: false,
+            trim_burned: true,
         }
     }
 }
@@ -573,6 +587,8 @@ pub struct HookConfig {
     pub top_margin_ratio: f64,
     pub uppercase: bool,
     pub max_chars: i64,
+    /// `auto` (donde no tape caras ni subtitulos), `top`, `middle` o `bottom`.
+    pub position: String,
 }
 
 impl Default for HookConfig {
@@ -587,6 +603,7 @@ impl Default for HookConfig {
             top_margin_ratio: 0.06,
             uppercase: true,
             max_chars: 70,
+            position: "auto".into(),
         }
     }
 }

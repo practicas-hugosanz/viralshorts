@@ -272,6 +272,119 @@ impl Completion for AnthropicClient {
 }
 
 // ----------------------------------------------------------------------------
+// Modelo local (Ollama, LM Studio...) con la API compatible de OpenAI
+// ----------------------------------------------------------------------------
+
+/// Un modelo que corre en este ordenador. Gratis y sin conexion; mas lento y
+/// menos fino que Claude, asi que se le pide lo mismo en lotes mas pequenos.
+pub struct LocalClient {
+    base_url: String,
+    model: String,
+    max_tokens: i64,
+    agent: ureq::Agent,
+}
+
+impl LocalClient {
+    /// Con el modelo pedido o, si no se dice, el primero que tenga el servidor.
+    /// Si el servidor no contesta, no hay cliente: se sigue sin modelo.
+    pub fn connect(cfg: &LlmConfig) -> Result<Self, String> {
+        let base_url = cfg.local_url.trim().trim_end_matches('/').to_string();
+        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+            return Err(format!("la direccion del modelo local no es valida: '{base_url}'"));
+        }
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(Duration::from_secs(900))
+            .user_agent("viralshorts")
+            .build();
+        let model = match cfg.local_model.trim() {
+            "" => list_models(&agent, &base_url)?
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("el servidor de {base_url} no tiene ningun modelo descargado"))?,
+            name => name.to_string(),
+        };
+        Ok(Self { base_url, model, max_tokens: cfg.max_tokens.min(8192), agent })
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub fn request_body(&self, system: &str, user: &str, schema: &Value, structured: bool) -> Value {
+        // El esquema va tambien en el texto: hay servidores que no saben de
+        // salidas estructuradas y modelos pequenos que lo necesitan leer.
+        let system = format!("{system}\n\nResponde SOLO con un objeto JSON, sin texto alrededor, que cumpla este esquema JSON:\n{schema}");
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "temperature": 0.3,
+            "stream": false,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        });
+        if structured {
+            body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": "respuesta", "schema": schema}});
+        }
+        body
+    }
+
+    fn post(&self, body: &Value) -> Result<Value, (Option<u16>, String)> {
+        match self.agent.post(&format!("{}/chat/completions", self.base_url)).set("content-type", "application/json").send_json(body) {
+            Ok(ok) => ok.into_json().map_err(|e| (None, format!("Respuesta ilegible del modelo local: {e}"))),
+            Err(ureq::Error::Status(code, response)) => {
+                let text = response.into_string().unwrap_or_default();
+                let detail = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| v["error"]["message"].as_str().or(v["error"].as_str()).map(str::to_string))
+                    .unwrap_or(text);
+                Err((Some(code), format!("Error code: {code} - {detail}")))
+            }
+            Err(ureq::Error::Transport(transport)) => Err((None, format!("Connection error: {transport}"))),
+        }
+    }
+}
+
+/// Los modelos que tiene el servidor (GET /models).
+pub fn list_models(agent: &ureq::Agent, base_url: &str) -> Result<Vec<String>, String> {
+    let body: Value = agent
+        .get(&format!("{}/models", base_url.trim_end_matches('/')))
+        .call()
+        .map_err(|e| format!("no contesta el modelo local en {base_url} ({e})"))?
+        .into_json()
+        .map_err(|e| format!("respuesta ilegible de {base_url} ({e})"))?;
+    Ok(body["data"].as_array().map(|list| list.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect()).unwrap_or_default())
+}
+
+/// Para el boton «Probar» de Ajustes: los modelos de esa direccion.
+pub fn local_models(base_url: &str) -> Result<Vec<String>, String> {
+    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(3)).timeout_read(Duration::from_secs(10)).build();
+    list_models(&agent, base_url.trim())
+}
+
+/// El JSON de una respuesta de modelo pequeno: a veces viene entre ```json, o
+/// con una frase delante.
+pub fn json_in(text: &str) -> Option<Value> {
+    if let Ok(value) = serde_json::from_str::<Value>(text.trim()) {
+        return Some(value);
+    }
+    let (start, end) = (text.find('{')?, text.rfind('}')?);
+    serde_json::from_str(&text[start..=end]).ok()
+}
+
+impl Completion for LocalClient {
+    fn complete(&self, system: &str, user: &str, schema: &Value) -> Result<Value, LlmError> {
+        let body = match self.post(&self.request_body(system, user, schema, true)) {
+            Ok(body) => body,
+            // Un servidor que no sabe de esquemas: se pide sin el.
+            Err((Some(400 | 404 | 415 | 422 | 500 | 501), _)) => self.post(&self.request_body(system, user, schema, false)).map_err(|(_, e)| LlmError(e))?,
+            Err((_, error)) => return Err(LlmError(error)),
+        };
+        let text = body["choices"][0]["message"]["content"].as_str().filter(|t| !t.trim().is_empty()).ok_or_else(|| LlmError("El modelo local no devolvio texto.".into()))?;
+        json_in(text).ok_or_else(|| LlmError("El modelo local no devolvio JSON valido.".into()))
+    }
+}
+
+// ----------------------------------------------------------------------------
 // Juez
 // ----------------------------------------------------------------------------
 
@@ -288,8 +401,20 @@ pub struct ClipJudge {
 }
 
 impl ClipJudge {
-    pub fn new(cfg: LlmConfig, cache_dir: Option<&Path>) -> Self {
-        let factory: Factory = Box::new(|cfg| AnthropicClient::from_env(cfg).map(|c| Box::new(c) as Box<dyn Completion>));
+    pub fn new(mut cfg: LlmConfig, cache_dir: Option<&Path>) -> Self {
+        let factory: Factory = if cfg.provider == "local" {
+            // Un modelo local tiene menos memoria de contexto: lotes pequenos.
+            cfg.batch_size = cfg.batch_size.min(4);
+            cfg.metadata_batch_size = cfg.metadata_batch_size.min(3);
+            Box::new(|cfg| {
+                LocalClient::connect(cfg).map(|c| {
+                    log::info!("Modelo local: {} en {}.", c.model(), cfg.local_url);
+                    Box::new(c) as Box<dyn Completion>
+                })
+            })
+        } else {
+            Box::new(|cfg| AnthropicClient::from_env(cfg).map(|c| Box::new(c) as Box<dyn Completion>))
+        };
         Self::build(cfg, cache_dir, None, factory)
     }
 
@@ -320,7 +445,7 @@ impl ClipJudge {
             match (self.factory)(&self.cfg) {
                 Ok(client) => self.client = Some(client),
                 Err(reason) => {
-                    log::warn!("Claude no disponible ({reason}). Se puntuara solo con heatmap + energia + densidad.");
+                    log::warn!("El modelo no esta disponible ({reason}). Se puntuara solo con heatmap + energia + densidad.");
                     self.disabled_reason = Some(reason);
                     return false;
                 }
@@ -562,7 +687,8 @@ impl ClipJudge {
     /// Identifica una peticion por su contenido Y por como se pidio. Cambiar de
     /// modelo o de esfuerzo invalida lo guardado: es otra respuesta.
     fn key(&self, text: &str, extra: &str) -> String {
-        let payload = [self.cfg.model.as_str(), self.cfg.effort.as_str(), extra, text].join("|");
+        let model = if self.cfg.provider == "local" { format!("local:{}", self.cfg.local_model) } else { self.cfg.model.clone() };
+        let payload = [model.as_str(), self.cfg.effort.as_str(), extra, text].join("|");
         format!("{:x}", Sha1::digest(payload.as_bytes()))[..20].to_string()
     }
 }
@@ -961,6 +1087,50 @@ mod tests {
     fn sin_servidor_el_error_es_de_conexion_y_se_reintenta() {
         let error = cliente("http://127.0.0.1:9").complete("s", "u", &json!({})).unwrap_err().0;
         assert!(error.to_lowercase().contains("connection") && is_retryable(&error), "{error}");
+    }
+
+    #[test]
+    fn el_modelo_local_recibe_el_esquema_y_devuelve_json() {
+        let modelos = json!({"data": [{"id": "qwen2.5:7b"}, {"id": "llama3.1"}]});
+        let respuesta = json!({"choices": [{"message": {"content": "Aqui tienes:\n```json\n{\"clips\": [1]}\n```"}}]});
+        let (url, recibidas) = servidor(vec![(200, modelos.to_string()), (200, respuesta.to_string())]);
+        let cfg = LlmConfig { provider: "local".into(), local_url: format!("{url}/v1/"), ..Default::default() };
+        let cliente = LocalClient::connect(&cfg).unwrap();
+        assert_eq!(cliente.model(), "qwen2.5:7b", "sin modelo pedido, el primero del servidor");
+        let valor = cliente.complete("sistema", "usuario", &json!({"type": "object"})).unwrap();
+        assert_eq!(valor, json!({"clips": [1]}));
+        let recibidas = recibidas.lock().unwrap();
+        assert!(recibidas[0].0.to_lowercase().starts_with("get /v1/models "), "{}", recibidas[0].0);
+        assert!(recibidas[1].0.to_lowercase().starts_with("post /v1/chat/completions "), "{}", recibidas[1].0);
+        let cuerpo: Value = serde_json::from_str(&recibidas[1].1).unwrap();
+        assert_eq!(cuerpo["model"], "qwen2.5:7b");
+        assert_eq!(cuerpo["response_format"]["json_schema"]["schema"], json!({"type": "object"}));
+        assert!(cuerpo["messages"][0]["content"].as_str().unwrap().contains("esquema JSON"));
+        assert_eq!(cuerpo["messages"][1], json!({"role": "user", "content": "usuario"}));
+    }
+
+    #[test]
+    fn un_servidor_sin_esquemas_se_pregunta_otra_vez_sin_ellos() {
+        let (url, recibidas) = servidor(vec![
+            (400, json!({"error": {"message": "response_format not supported"}}).to_string()),
+            (200, json!({"choices": [{"message": {"content": "{\"ok\": true}"}}]}).to_string()),
+        ]);
+        let cfg = LlmConfig { provider: "local".into(), local_url: format!("{url}/v1"), local_model: "mio".into(), ..Default::default() };
+        let valor = LocalClient::connect(&cfg).unwrap().complete("s", "u", &json!({})).unwrap();
+        assert_eq!(valor, json!({"ok": true}));
+        let segunda: Value = serde_json::from_str(&recibidas.lock().unwrap()[1].1).unwrap();
+        assert!(segunda.get("response_format").is_none());
+    }
+
+    #[test]
+    fn sin_servidor_local_no_hay_juez_y_no_se_rompe() {
+        let cfg = LlmConfig { provider: "local".into(), local_url: "http://127.0.0.1:9/v1".into(), ..Default::default() };
+        assert!(LocalClient::connect(&cfg).err().unwrap().contains("no contesta"));
+        let mut juez = ClipJudge::new(cfg, None);
+        assert!(!juez.available());
+        assert!(LocalClient::connect(&LlmConfig { local_url: "ftp://x".into(), ..Default::default() }).is_err());
+        assert_eq!(json_in("nada"), None);
+        assert_eq!(json_in("{\"a\": 1}"), Some(json!({"a": 1})));
     }
 
     #[test]
