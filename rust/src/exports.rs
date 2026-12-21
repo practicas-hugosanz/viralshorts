@@ -67,6 +67,13 @@ pub fn write_csv(output_dir: &Path, name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+/// `short_2` antes que `short_10`: por numero y no por letras.
+pub fn short_order(video: &Path) -> (u64, String) {
+    let stem = video.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+    let number = stem.strip_prefix("short_").and_then(|n| n.parse().ok()).unwrap_or(u64::MAX);
+    (number, stem)
+}
+
 fn rows(output_dir: &Path) -> Vec<[String; 10]> {
     let Ok(entries) = std::fs::read_dir(output_dir) else { return Vec::new() };
     let mut videos: Vec<PathBuf> = entries
@@ -77,7 +84,7 @@ fn rows(output_dir: &Path) -> Vec<[String; 10]> {
             name.starts_with("short_") && name.ends_with(".mp4")
         })
         .collect();
-    videos.sort();
+    videos.sort_by_key(|video| short_order(video));
 
     let text = |value: &Value| match value {
         Value::Null => String::new(),

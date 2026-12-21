@@ -13,6 +13,7 @@
 //! muy largas.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use crate::config::{Config, OutputConfig};
@@ -132,8 +133,13 @@ pub fn render(request: &RenderRequest, cfg: &Config) -> Result<PathBuf> {
     }
     args.extend(filter_args);
     args.extend(["-map", "[vout]", "-map", "[aout]"].map(String::from));
-    args.extend(video_encoder_args(&cfg.output, &resolve_encoder(&cfg.output)));
-    args.extend([
+    let inputs = args;
+    let name = request.output.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // Se codifica en la carpeta de trabajo y solo al terminar pasa a su sitio:
+    // parar a medias o un fallo no deja un short roto en «Mis shorts», ni se
+    // lleva por delante la version anterior al rehacerlo.
+    let draft = request.work_dir.join(format!("montaje_{name}"));
+    let finish = [
         "-pix_fmt".into(), "yuv420p".into(),
         "-r".into(), layout.fps.to_string(),
         "-c:a".into(), "aac".into(),
@@ -143,19 +149,63 @@ pub fn render(request: &RenderRequest, cfg: &Config) -> Result<PathBuf> {
         "-movflags".into(), "+faststart".into(),
         "-t".into(), format!("{duration:.3}"),
         "-shortest".into(),
-        abs(&request.output),
-    ]);
+        abs(&draft),
+    ];
 
     if let Some(parent) = request.output.parent() {
         std::fs::create_dir_all(parent).map_err(io_error)?;
     }
     // cwd = work_dir para que el filtro subtitles reciba un nombre relativo sin
     // letra de unidad ni dos puntos, que son un infierno de escapar en Windows.
-    let name = request.output.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    ffmpeg::run(&args, Some(&request.work_dir), Some(duration), &format!("render {name}"))?;
+    let encode = |encoder: &str| {
+        let mut args = inputs.clone();
+        args.extend(video_encoder_args(&cfg.output, encoder));
+        args.extend(finish.iter().cloned());
+        ffmpeg::run(&args, Some(&request.work_dir), Some(duration), &format!("render {name}"))
+    };
+    let encoder = resolve_encoder(&cfg.output);
+    let mut outcome = encode(&encoder);
+    if let Err(error) = &outcome {
+        // La prueba de un fotograma pasa y el montaje de verdad puede fallar:
+        // controlador viejo, memoria de la tarjeta, demasiadas codificaciones a
+        // la vez. Con el procesador sale siempre.
+        if encoder != cfg.output.video_codec {
+            log::warn!("La tarjeta grafica ({encoder}) no pudo montar {name}: {}. Se repite con el procesador.", last_line(&error.0));
+            HARDWARE_FAILED.store(true, Ordering::SeqCst);
+            outcome = encode(&cfg.output.video_codec);
+        }
+    }
+    if let Err(error) = outcome {
+        let _ = std::fs::remove_file(&draft);
+        return Err(error);
+    }
+    move_into_place(&draft, &request.output)?;
 
     log::info!("Listo: {} ({duration:.1}s)", request.output.display());
     Ok(request.output.clone())
+}
+
+/// La codificacion por hardware ya ha fallado en esta ejecucion.
+static HARDWARE_FAILED: AtomicBool = AtomicBool::new(false);
+
+fn last_line(text: &str) -> &str {
+    text.trim().lines().last().unwrap_or("").trim()
+}
+
+/// Lleva el montaje terminado a su sitio. Si la carpeta de salida esta en otro
+/// disco no se puede renombrar: se copia al lado con otro nombre y se cambia.
+fn move_into_place(draft: &Path, output: &Path) -> Result<()> {
+    if std::fs::rename(draft, output).is_ok() {
+        return Ok(());
+    }
+    let name = output.file_name().unwrap_or_default().to_string_lossy();
+    let beside = output.with_file_name(format!("copiando_{name}.tmp"));
+    let moved = std::fs::copy(draft, &beside)
+        .and_then(|_| std::fs::rename(&beside, output))
+        .map_err(|e| FfmpegError(format!("No se pudo guardar {} ({e}). Comprueba que hay sitio en el disco y que no lo tienes abierto en otro programa.", output.display())));
+    let _ = std::fs::remove_file(&beside);
+    let _ = std::fs::remove_file(draft);
+    moved
 }
 
 /// Composicion "fit": desenfoque (sobre la copia a un cuarto de tamano) y
@@ -277,6 +327,7 @@ pub fn build_graph(
 
     // Sin la franja de subtitulos pegados: todo lo de despues ve un video mas bajo.
     let trim = if request.trim_bottom > 0.0 { even((podcast_info.height as f64 * request.trim_bottom.min(0.4)) as i64) } else { 0 };
+    let whole = podcast_info;
     let trimmed = MediaInfo { height: podcast_info.height - trim, ..podcast_info.clone() };
     let podcast_info = &trimmed;
 
@@ -292,7 +343,7 @@ pub fn build_graph(
 
     // --- panel superior: el podcast ---------------------------------------
     let mut top = vec!["[0:v]setpts=PTS-STARTPTS".to_string(), format!("fps={fps}")];
-    top.extend(square_pixels(podcast_info));
+    top.extend(square_pixels(whole)); // antes de recortar: con el alto original
     if trim > 0 {
         top.push(format!("crop=iw:ih-{trim}:0:0"));
     }
@@ -441,12 +492,17 @@ pub fn build_graph(
     }
 
     // --- audio: solo el del podcast, normalizado --------------------------
-    let mut audio = vec!["[0:a]asetpts=PTS-STARTPTS".to_string()];
-    if request.plan.enabled() {
+    // Un video sin pista de sonido se monta en silencio en vez de fallar.
+    let mut audio = if podcast_info.has_audio {
+        vec!["[0:a]asetpts=PTS-STARTPTS".to_string()]
+    } else {
+        vec![format!("anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{:.3}", request.plan.output_duration())]
+    };
+    if request.plan.enabled() && podcast_info.has_audio {
         audio.push(format!("aselect='{}'", select_expr(&request.plan.keeps)));
         audio.push("asetpts=N/SR/TB".into());
     }
-    if cfg.audio.loudnorm {
+    if cfg.audio.loudnorm && podcast_info.has_audio {
         // Sin esto los clips suenan mas bajos que el resto del feed y el
         // espectador percibe el video como "peor" sin saber por que.
         audio.push(format!(
@@ -694,6 +750,9 @@ pub fn video_encoder_args(out: &OutputConfig, encoder: &str) -> Vec<String> {
 /// Nombre del codificador a usar. Se decide una vez por ejecucion.
 pub fn resolve_encoder(out: &OutputConfig) -> String {
     static CHOICE: OnceLock<String> = OnceLock::new();
+    if HARDWARE_FAILED.load(Ordering::SeqCst) {
+        return out.video_codec.clone();
+    }
     CHOICE
         .get_or_init(|| {
             let preference = if out.use_nvenc { "h264_nvenc" } else { out.hardware_encoder.as_str() };

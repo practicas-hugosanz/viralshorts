@@ -11,7 +11,7 @@
 //! El resultado se cachea en disco: volver a lanzar el pipeline sobre el mismo
 //! video con la misma configuracion no vuelve a transcribir.
 
-use std::io::{BufRead, BufReader};
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
@@ -109,6 +109,18 @@ pub fn is_gpu_failure(error: &str) -> bool {
     GPU_FAILURES.iter().any(|mark| lowered.contains(mark))
 }
 
+/// El motor se cayo sin decir nada (un controlador de la tarjeta viejo, poca
+/// memoria): Windows devuelve un codigo de excepcion (0xC0000005...), que como
+/// numero con signo es muy negativo. Merece el mismo reintento con el procesador.
+pub fn is_crash(error: &str) -> bool {
+    error
+        .split("whisper-cli fallo (codigo ")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .and_then(|code| code.parse::<i64>().ok())
+        .is_some_and(|code| code < -1)
+}
+
 pub struct Transcriber {
     cfg: TranscribeConfig,
     cache_dir: PathBuf,
@@ -170,7 +182,7 @@ impl Transcriber {
         let options = self.options();
         let device = self.resolve_device();
         match self.engine.transcribe(wav, device, &options, on_progress) {
-            Err(error) if device == Device::Gpu && is_gpu_failure(&error.0) => {
+            Err(error) if device == Device::Gpu && (is_gpu_failure(&error.0) || is_crash(&error.0)) => {
                 log::warn!("La tarjeta grafica no se pudo usar para transcribir ({error}).");
                 log::warn!("Se sigue con el procesador: tarda mas, pero termina.");
                 self.cpu_only = true;
@@ -594,7 +606,7 @@ impl Engine for WhisperCpp {
         let live = child.stdout.take().map(|out| {
             let offset = options.offset;
             std::thread::spawn(move || {
-                for line in BufReader::new(out).lines().map_while(std::result::Result::ok) {
+                for line in ffmpeg::lossy_lines(out) {
                     if let Some((start, text)) = parse_live_line(&line) {
                         crate::progress::result("texto", serde_json::json!({"t": offset + start, "texto": text}));
                     }
@@ -603,7 +615,7 @@ impl Engine for WhisperCpp {
         });
         let mut tail: Vec<String> = Vec::new();
         if let Some(stderr) = child.stderr.take() {
-            for line in BufReader::new(stderr).lines().map_while(std::result::Result::ok) {
+            for line in ffmpeg::lossy_lines(stderr) {
                 if let Some(fraction) = parse_progress(&line) {
                     on_progress(fraction);
                 } else if !line.trim().is_empty() {
@@ -627,7 +639,10 @@ impl Engine for WhisperCpp {
             return Err(TranscribeError(format!("whisper-cli fallo (codigo {}): {detail}", status.code().unwrap_or(-1))));
         }
 
-        let text = std::fs::read_to_string(&json_path)
+        // whisper parte a veces una letra con tilde entre dos tokens: el fichero
+        // no es UTF-8 perfecto, y por una letra no se tira toda la transcripcion.
+        let text = std::fs::read(&json_path)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .map_err(|e| TranscribeError(format!("whisper-cli no dejo resultado en {}: {e}", json_path.display())))?;
         let _ = std::fs::remove_file(&json_path);
         parse_whisper_json(&text)
@@ -888,6 +903,14 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     // -- reintento en CPU -------------------------------------------------------
+
+    #[test]
+    fn se_distingue_un_motor_caido_de_un_error_normal() {
+        assert!(is_crash("whisper-cli fallo (codigo -1073741819): "));
+        for normal in ["whisper-cli fallo (codigo 1): bad file", "whisper-cli fallo (codigo -1): parado", "sin red", ""] {
+            assert!(!is_crash(normal), "{normal}");
+        }
+    }
 
     #[derive(Default)]
     struct Estado {

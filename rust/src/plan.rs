@@ -219,7 +219,11 @@ fn write_json(path: &Path, data: &Value) -> Result<(), PlanError> {
         std::fs::create_dir_all(parent).map_err(|e| PlanError::Io(format!("No se pudo crear {}: {e}", parent.display())))?;
     }
     let text = serde_json::to_string_pretty(data).map_err(|e| PlanError::Io(e.to_string()))?;
-    std::fs::write(path, text).map_err(|e| PlanError::Io(format!("No se pudo escribir {}: {e}", path.display())))
+    // En dos pasos: cerrar la app a mitad no deja un plan a medias.
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, text)
+        .and_then(|_| std::fs::rename(&temp, path))
+        .map_err(|e| PlanError::Io(format!("No se pudo escribir {}: {e}", path.display())))
 }
 
 fn clip_dict(clip: &Window, meta: Option<&ClipMetadata>, selected: bool) -> Value {
@@ -424,6 +428,23 @@ pub fn retext_words(old: &[Word], text: &str) -> Vec<Word> {
 
 const STYLES: [&str; 5] = ["classic", "box", "marker", "neon", "minimal"];
 
+/// Las palabras de un clip en su nuevo tramo: dentro de lo que ya abarcaba, las
+/// de ahora (con lo que se haya corregido o borrado a mano); fuera, las de
+/// cuando salio. Una palabra entra si su mitad cae dentro del tramo.
+fn words_in_range(c: &PlanClip, original: &OriginalClip, start: f64, end: f64) -> Vec<Word> {
+    let middle = |w: &Word| (w.start + w.end) / 2.0;
+    let mut words: Vec<Word> = original
+        .words
+        .iter()
+        .filter(|w| middle(w) < c.start || middle(w) > c.end)
+        .chain(c.words.iter())
+        .filter(|w| middle(w) >= start && middle(w) <= end)
+        .cloned()
+        .collect();
+    words.sort_by(|a, b| a.start.total_cmp(&b.start));
+    words
+}
+
 /// Aplica los cambios de edicion de un clip sobre su JSON.
 ///
 ///  * `recorte`: `{inicio, fin}` = segundos que se quitan al principio y al final
@@ -449,6 +470,7 @@ fn edit_clip(clip: &mut Value, change: &Value) {
             c.end = original.end;
             c.text = original.text;
             c.words = original.words;
+            c.retranscribe = false;
         }
     }
 
@@ -459,11 +481,7 @@ fn edit_clip(clip: &mut Value, change: &Value) {
         let (start, end) = (start.max(0.0), end);
         if end - start >= 3.0 && end - start <= 600.0 && ((start - c.start).abs() > 0.01 || (end - c.end).abs() > 0.01) {
             let original = c.original.clone().unwrap_or_else(|| snapshot(&c));
-            let mut pool: Vec<Word> = original.words.iter().chain(c.words.iter()).cloned().collect();
-            pool.sort_by(|a, b| a.start.total_cmp(&b.start));
-            pool.dedup_by(|a, b| (a.start - b.start).abs() < 0.02);
-            // Una palabra entra si su mitad cae dentro (la del borde no se pierde).
-            let words: Vec<Word> = pool.into_iter().filter(|w| (w.start + w.end) / 2.0 >= start && (w.start + w.end) / 2.0 <= end).collect();
+            let words = words_in_range(&c, &original, start, end);
             retranscribe = retranscribe || start < original.start - 0.3 || end > original.end + 0.3;
             c.start = start;
             c.end = end;
@@ -478,13 +496,12 @@ fn edit_clip(clip: &mut Value, change: &Value) {
         let cut_end = trim.get("fin").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 30.0);
         let original = c.original.clone().unwrap_or_else(|| snapshot(&c));
         let (now_start, now_end) = (c.start - original.start, original.end - c.end);
-        // Solo si de verdad cambia: recalcular desde el original tiraria las
-        // correcciones de texto hechas despues del ultimo recorte.
+
         let changed = (cut_start - now_start).abs() > 0.01 || (cut_end - now_end).abs() > 0.01;
         let (new_start, new_end) = (original.start + cut_start, original.end - cut_end);
         if changed && new_end - new_start >= 5.0 {
             // Puede no quedar ninguna palabra (un trozo sin voz): sale sin subtitulos.
-            let words: Vec<Word> = original.words.iter().filter(|w| w.start >= new_start - 0.02 && w.end <= new_end + 0.02).cloned().collect();
+            let words = words_in_range(&c, &original, new_start, new_end);
             c.start = new_start;
             c.end = new_end;
             c.text = join_words(&words);
@@ -520,9 +537,7 @@ fn edit_clip(clip: &mut Value, change: &Value) {
     clip["texto"] = json!(c.text);
     clip["palabras"] = words_to_json(&c.words);
     clip["estilo"] = json!(c.style);
-    if retranscribe {
-        clip["retranscribir"] = json!(true);
-    }
+    clip["retranscribir"] = json!(retranscribe);
     match &c.original {
         Some(o) => clip["original"] = json!({"inicio": round_to(o.start, 3), "fin": round_to(o.end, 3), "texto": o.text, "palabras": words_to_json(&o.words)}),
         None => {
@@ -885,9 +900,11 @@ mod tests {
         let clip = &dentro.clips[0];
         assert_eq!((clip.start, clip.end, clip.retranscribe), (14.0, 22.0, false));
         assert_eq!(clip.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["p4", "p5", "P6", "p7"]);
-        // Volver a ampliar recupera las palabras del clip de cuando salio.
+        // Volver a ampliar recupera lo de cuando salio, sin deshacer lo corregido
+        // ni devolver lo que se borro a mano (de la p8 a la p11).
         let otra_vez = update(&path, &[json!({"n": 1, "rango": {"inicio": 10.0, "fin": 30.0}})]).unwrap();
-        assert_eq!((otra_vez.clips[0].words.len(), otra_vez.clips[0].retranscribe), (20, false));
+        assert_eq!((otra_vez.clips[0].words.len(), otra_vez.clips[0].retranscribe), (16, false));
+        assert_eq!(texto(&otra_vez.clips[0].words).split(' ').skip(3).take(6).collect::<Vec<_>>(), ["p3", "p4", "p5", "P6", "p7", "p12"]);
         // Mas alla de lo transcrito: hay que escucharlo al montar.
         let fuera = update(&path, &[json!({"n": 1, "rango": {"inicio": 5.0, "fin": 40.0}})]).unwrap();
         assert_eq!((fuera.clips[0].start, fuera.clips[0].end, fuera.clips[0].retranscribe), (5.0, 40.0, true));

@@ -554,7 +554,14 @@ const PROFANITY_ROOTS: &[&str] = &[
 const PROFANITY_PREFIXES: &[&str] = &["hijo", "hija", "hijode", "gili", "mala", "malla"];
 
 /// Palabras inocentes que empiezan por una de las raices.
-const NOT_PROFANITY: &[&str] = &["follaje", "follajes", "coñac", "coñacs"];
+const NOT_PROFANITY: &[&str] = &["jodie", "maricel", "cagliari"];
+
+/// Y principios de palabras (o de apellidos) inocentes: "followers" no es
+/// "f#llowers", ni Vergara, "V#rgara".
+const INNOCENT_STARTS: &[&str] = &[
+    "follaj", "follow", "follon", "coñac", "vergara", "vergel", "maricarmen", "maricruz", "marichal", "marichu", "dicken", "dickin",
+    "jodorowsk", "jodhpur", "cagliostro", "putativ", "pollast", "pollack", "shitake",
+];
 
 const VOWELS: &str = "aeiouáéíóúü";
 
@@ -581,7 +588,7 @@ fn fold_word(word: &str) -> String {
 /// Posicion y raiz malsonante dentro de la palabra, si la hay.
 fn find_root(word: &str) -> Option<(usize, String)> {
     let folded = fold_word(word);
-    if NOT_PROFANITY.contains(&folded.as_str()) {
+    if NOT_PROFANITY.contains(&folded.as_str()) || INNOCENT_STARTS.iter().any(|start| folded.starts_with(start)) {
         return None;
     }
     for root in PROFANITY_ROOTS {
@@ -1072,10 +1079,13 @@ mod tests {
 
     #[test]
     fn lo_inocente_no_se_toca() {
-        for texto in ["reputacion", "computadora", "conocer", "con", "follaje", "coñac", "hola", "", "...", "dispute"] {
+        for texto in ["reputacion", "computadora", "conocer", "con", "follaje", "coñac", "hola", "", "...", "dispute", "followers", "follón", "Vergara", "Maricarmen", "Dickens", "Jodorowsky", "Cagliari", "Jodie"] {
             assert_eq!(tapar(texto), texto, "{texto}");
         }
         assert_eq!(tapar("coño"), "c#ño");
+        for texto in ["follar", "jodiendo", "maricón", "cagada", "verga"] {
+            assert_ne!(tapar(texto), texto, "{texto}");
+        }
     }
 
     #[test]

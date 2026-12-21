@@ -74,11 +74,14 @@ pub fn delete_short(base: &Path, id: &str) -> Result<usize, String> {
     let video = resolve_short(base, id).ok_or("Ese short no existe.")?;
     let folder = video.parent().ok_or("Ese short no existe.")?.to_path_buf();
     let stem = video.file_stem().ok_or("Ese short no existe.")?.to_string_lossy().into_owned();
+    let clean = stem.strip_prefix("short_").map(|n| format!("sin-subtitulos_{n}.mp4"));
     let mut removed = 0;
     for entry in std::fs::read_dir(&folder).map_err(|e| e.to_string())?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        // Tambien la version anterior y la que va sin subtitulos.
+        let own = name.strip_prefix(BACKUP).unwrap_or(&name);
         // `short_1.` y no `short_1`: que `short_10` no caiga con `short_1`.
-        if name.starts_with(&format!("{stem}.")) || name.starts_with(&format!("{BACKUP}{stem}.")) {
+        if own.starts_with(&format!("{stem}.")) || clean.as_deref() == Some(own) {
             std::fs::remove_file(entry.path()).map_err(|e| format!("No se pudo borrar {name}: {e}"))?;
             removed += 1;
         }
@@ -123,6 +126,12 @@ pub fn has_backup(video: &Path) -> bool {
 /// Guarda el short tal como esta antes de rehacerlo (solo la ultima version).
 pub fn backup_short(video: &Path) -> Result<(), String> {
     let folder = video.parent().ok_or("Ese short no existe.")?;
+    // La copia es de este mismo video: el retoque anterior no llego a montarse.
+    // Se deja como esta, que guarda el plan de antes de aquel intento.
+    let print = |path: &Path| std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+    if backup_of(video).is_some_and(|backup| print(&backup).is_some() && print(&backup) == print(video)) {
+        return Ok(());
+    }
     let prefix = format!("{BACKUP}{}.", video.file_stem().unwrap_or_default().to_string_lossy());
     let clean = video.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("short_")).map(|n| format!("{BACKUP}sin-subtitulos_{n}.mp4"));
     for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())?.flatten() {
@@ -162,7 +171,7 @@ pub fn undo_retouch(base: &Path, id: &str) -> Result<(), String> {
     }
     for file in saved {
         let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        std::fs::rename(&file, folder.join(name.trim_start_matches(BACKUP))).map_err(|e| format!("No se pudo recuperar {name}: {e}"))?;
+        std::fs::rename(&file, folder.join(name.strip_prefix(BACKUP).unwrap_or(&name))).map_err(|e| format!("No se pudo recuperar {name}: {e}"))?;
     }
     let sheet = folder.join("publicaciones.csv");
     if sheet.is_file() {
@@ -216,6 +225,10 @@ pub fn upload_short(base: &Path, root: &Path, id: &str, privacy: &str, publish_a
         publish_at: publish_at.map(str::to_string),
     };
     let url = crate::youtube::upload(root, &video, &details, endpoints).map_err(|e| e.to_string())?;
+    // Subir tarda minutos: si entre tanto se ha cambiado el titulo, no se pisa.
+    if let Some(now) = std::fs::read_to_string(&sidecar).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(Value::is_object) {
+        data = now;
+    }
     data["youtube"] = json!({"url": url, "privacidad": details.snippet()["status"]["privacyStatus"], "programado": publish_at});
     let _ = std::fs::write(&sidecar, serde_json::to_string_pretty(&data).unwrap_or_default());
     Ok(url)
@@ -315,6 +328,33 @@ mod tests {
             json!({"publicacion": {"title": titulo, "hook": "g", "hashtags": ["a"], "description": "d"}, "fuente": {"marca": "1:00"}}).to_string(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn borrar_un_short_se_lleva_todas_sus_versiones() {
+        let dir = tempfile::tempdir().unwrap();
+        for fichero in ["short_1.mp4", "short_1.json", "sin-subtitulos_1.mp4", "anterior_short_1.mp4", "anterior_sin-subtitulos_1.mp4", "short_10.mp4", "sin-subtitulos_10.mp4"] {
+            std::fs::write(dir.path().join(fichero), b"v").unwrap();
+        }
+        delete_short(dir.path(), "short_1.mp4").unwrap();
+        let mut quedan: Vec<String> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        quedan.sort();
+        assert_eq!(quedan, ["short_10.mp4", "sin-subtitulos_10.mp4"]);
+    }
+
+    #[test]
+    fn un_retoque_que_no_se_monto_no_estropea_la_copia_para_deshacer() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("short_1.mp4");
+        let plan = dir.path().join("short_1.retoque.json");
+        std::fs::write(&video, b"video").unwrap();
+        std::fs::write(&plan, b"plan bueno").unwrap();
+        backup_short(&video).unwrap();
+        // Se guarda el cambio, el montaje falla, y se vuelve a intentar.
+        std::fs::write(&plan, b"plan a medias").unwrap();
+        backup_short(&video).unwrap();
+        undo_retouch(dir.path(), "short_1.mp4").unwrap();
+        assert_eq!(std::fs::read(&plan).unwrap(), b"plan bueno");
     }
 
     #[test]

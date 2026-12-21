@@ -46,6 +46,7 @@ fn peticion(dir: &Path, plan: JumpCutPlan, track: Option<Track>, nombre: &str) -
         beeps: Vec::new(),
         whooshes: Vec::new(),
         emojis: Vec::new(),
+        trim_bottom: 0.0,
     }
 }
 

@@ -195,13 +195,23 @@ fn set_overall(state: &Shared, overall: f64) {
 
 /// Instala lo que falte. Bloquea hasta terminar; el estado se va actualizando.
 pub fn install(root: &Path, tools: &[Tool], state: &Shared) {
-    {
-        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.running {
-            return;
-        }
-        *s = State { running: true, ..Default::default() };
+    if begin(state) {
+        install_begun(root, tools, state);
     }
+}
+
+/// Deja el estado en "instalando". False si ya hay otra instalacion en marcha.
+pub fn begin(state: &Shared) -> bool {
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    if s.running {
+        return false;
+    }
+    *s = State { running: true, ..Default::default() };
+    true
+}
+
+/// El trabajo de `install`, con el estado ya puesto por `begin`.
+pub fn install_begun(root: &Path, tools: &[Tool], state: &Shared) {
     let outcome = install_all(root, tools, state);
     let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
     s.running = false;
@@ -245,6 +255,38 @@ fn install_all(root: &Path, tools: &[Tool], state: &Shared) -> Result<(), String
         note(state, &format!("{} listo", tool.label()), (index + 1) as f64 / total);
     }
     Ok(())
+}
+
+/// Pone el ultimo yt-dlp si el que instalo la app tiene mas de `older_than`.
+/// YouTube cambia y uno de hace meses deja de descargar. Devuelve si lo ha
+/// cambiado por otro. Uno del sistema (en el PATH) no se toca.
+pub fn refresh_ytdlp(root: &Path, older_than: std::time::Duration) -> bool {
+    refresh_ytdlp_from(YTDLP_URL, root, older_than)
+}
+
+pub fn refresh_ytdlp_from(url: &str, root: &Path, older_than: std::time::Duration) -> bool {
+    let current = root.join("bin").join(exe("yt-dlp"));
+    let age = std::fs::metadata(&current).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    if age.is_none_or(|age| age < older_than) {
+        return false;
+    }
+    let fresh = root.join("bin").join(exe("yt-dlp-nuevo"));
+    // Lo que quedase a medias seria de otra version: no se puede continuar.
+    let _ = std::fs::remove_file(fresh.with_extension("exe.part"));
+    log::info!("Actualizando yt-dlp...");
+    if let Err(error) = fetch::download_file_with(url, &fresh, "yt-dlp", &mut |_, _| {}) {
+        log::warn!("No se pudo actualizar yt-dlp: {error}");
+        return false;
+    }
+    let digest = |path: &Path| crate::update::sha256_file(path).ok();
+    let changed = digest(&fresh) != digest(&current);
+    // Si es el mismo, tambien se sustituye: su fecha dice que esta al dia.
+    if let Err(error) = std::fs::rename(&fresh, &current) {
+        log::warn!("No se pudo sustituir yt-dlp ({error}); se sigue con el que habia.");
+        let _ = std::fs::remove_file(&fresh);
+        return false;
+    }
+    changed
 }
 
 fn scratch(root: &Path, name: &str) -> PathBuf {
@@ -349,7 +391,11 @@ pub fn extract(zip: &Path, dest: &Path, wanted: impl Fn(&str) -> bool) -> Result
         let target = dest.join(file_name);
         let mut data = Vec::with_capacity(entry.size() as usize);
         entry.read_to_end(&mut data).map_err(|e| format!("No se pudo leer {name} del ZIP: {e}"))?;
-        std::fs::write(&target, data).map_err(|e| format!("No se pudo escribir {}: {e}", target.display()))?;
+        // Con otro nombre hasta que esta entero: un .exe a medias pareceria instalado.
+        let partial = dest.join(format!("{file_name}.nuevo"));
+        std::fs::write(&partial, data)
+            .and_then(|_| std::fs::rename(&partial, &target))
+            .map_err(|e| format!("No se pudo escribir {}: {e}", target.display()))?;
         copied += 1;
     }
     Ok(copied)
@@ -384,6 +430,44 @@ mod tests {
         assert_eq!(copiados, 2);
         assert_eq!(std::fs::read(destino.join("ffmpeg.exe")).unwrap(), b"F");
         assert!(destino.join("ffprobe.exe").is_file() && !destino.join("ffplay.exe").exists());
+    }
+
+    #[test]
+    fn un_yt_dlp_viejo_se_cambia_por_el_ultimo() {
+        use std::io::{BufRead, BufReader, Write};
+        let servidor = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/yt-dlp.exe", servidor.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in servidor.incoming().flatten() {
+                let mut lineas = BufReader::new(stream.try_clone().unwrap()).lines();
+                while lineas.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+                let cuerpo = vec![b'n'; 5000];
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", cuerpo.len());
+                let _ = stream.write_all(&cuerpo);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let nunca = std::time::Duration::from_secs(3600);
+        let siempre = std::time::Duration::ZERO;
+        assert!(!refresh_ytdlp_from(&url, dir.path(), siempre), "si no lo instalo la app, no se toca nada");
+        let actual = dir.path().join("bin").join(exe("yt-dlp"));
+        std::fs::create_dir_all(actual.parent().unwrap()).unwrap();
+        std::fs::write(&actual, b"viejo").unwrap();
+        assert!(!refresh_ytdlp_from(&url, dir.path(), nunca), "es reciente");
+        assert!(!refresh_ytdlp_from("http://127.0.0.1:9/x", dir.path(), siempre), "sin red se sigue con el que hay");
+        assert_eq!(std::fs::read(&actual).unwrap(), b"viejo");
+        assert!(refresh_ytdlp_from(&url, dir.path(), siempre));
+        assert_eq!(std::fs::read(&actual).unwrap().len(), 5000);
+        assert!(!refresh_ytdlp_from(&url, dir.path(), siempre), "ya era el ultimo");
+    }
+
+    #[test]
+    fn una_segunda_instalacion_no_se_pierde_en_silencio() {
+        let state = Shared::default();
+        state.lock().unwrap().done = true;
+        assert!(begin(&state));
+        assert!(!state.lock().unwrap().done, "el «Listo» de la anterior no vale para esta");
+        assert!(!begin(&state), "ya hay una en marcha");
     }
 
     #[test]

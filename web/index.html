@@ -1924,6 +1924,7 @@ kbd { font: 600 11px var(--ui); padding: 0 6px; border-radius: 6px; border: 1px 
         <div><label class="lbl-t" for="rt-cut-end">Terminar antes (s)</label><input type="number" id="rt-cut-end" min="0" max="30" step="0.5"></div>
       </div>
       <p class="hint" id="rt-len"></p>
+      <p class="hint" id="rt-msg" role="alert" style="color:var(--bad)" hidden></p>
       <div class="fields">
         <div class="wide">
           <label class="lbl-t" for="rt-style">Estilo de los subtítulos</label>
@@ -2014,6 +2015,9 @@ const VIEWS = ["crear", "trabajo", "editor", "biblioteca", "ajustes"];
 let VIEW = "crear";
 
 function go(view) {
+  // Un vídeo que se deja atrás no sigue sonando.
+  if (view !== "editor") edVideo.pause();
+  if (view !== "biblioteca") $("results").querySelectorAll("video").forEach(v => v.pause());
   VIEW = view;
   VIEWS.forEach(v => { $("view-" + v).hidden = v !== view; });
   // El título de cada vista va arriba, junto a los botones de ayuda y avisos.
@@ -2141,6 +2145,7 @@ function loadForm() {
   Object.keys(STYLE).forEach(k => { if (data[k]) $(k).value = data[k]; });
   syncLook();
   paintLlm();
+  presetFromFields();   // con valores a medida no queda marcada una opción que no es
 }
 
 // ===========================================================================
@@ -2515,13 +2520,19 @@ function explain(raw) {
   const rules = [
     [/no se encontro ffmpeg|ffmpeg.*no.*PATH/i,
      ["Falta ffmpeg", "Es el programa que monta el vídeo. Cierra Viral Shorts y vuelve a abrirlo: la primera pantalla lo descarga sola."]],
-    [/ANTHROPIC_API_KEY|api[_ ]key|authentication|401|credit balance/i,
+    [/cookie database|DPAPI|decrypt.{0,40}cookie/i,
+     ["No se pueden leer las cookies de ese navegador", "Chrome y Edge no dejan leerlas mientras están abiertos, y a veces ni cerrados. Con Firefox suele funcionar: entra en YouTube con él y vuelve a probar.", "cookies"]],
+    [/ANTHROPIC_API_KEY|api[_ ]key|authentication_error|credit balance|(claude|anthropic).{0,60}\b401\b/i,
      ["Claude no ha podido entrar", "Falta la clave <code>ANTHROPIC_API_KEY</code> o no tiene saldo. Apaga <b>Que Claude elija y titule</b> en Ajustes y todo lo demás seguirá funcionando."]],
     [/carpeta de trabajo.*ocupada|WorkDirBusy|ya hay un proceso|cerrojo/i,
      ["Ya hay otra ejecución en marcha", "Espera a que termine, o pulsa Detener antes de volver a lanzarla."]],
     [/Sign in to confirm|not a bot|age.?restricted|cookies/i,
      ["YouTube pide iniciar sesión para este vídeo", "Pasa con vídeos con restricción de edad o cuando YouTube sospecha de una descarga automática. Si has entrado en YouTube con tu navegador, puede usar sus cookies.", "cookies"]],
-    [/Private video|unavailable|bot/i,
+    [/HTTP Error 403|Requested format is not available|Unable to extract|nsig extraction/i,
+     ["YouTube no ha dejado descargar el vídeo", "YouTube cambia a menudo. La aplicación ya ha probado con la última versión del descargador: vuelve a intentarlo dentro de un rato, o descarga el vídeo a mano y elígelo como archivo.", "cookies"]],
+    [/getaddrinfo|Failed to resolve|timed out|Connection (reset|refused|aborted)|Network is unreachable/i,
+     ["No hay conexión", "Comprueba tu internet y vuelve a intentarlo: la descarga sigue por donde iba."]],
+    [/Private video|video (is )?(unavailable|not available|private)|has been removed/i,
      ["YouTube no deja descargar ese vídeo", "Suele pasar con vídeos privados o que ya no existen. Prueba con otro enlace, o descarga el vídeo a mano y elígelo como archivo."]],
     [/is not a valid URL|Unsupported URL|no such file|No existe/i,
      ["Ese enlace o archivo no vale", "Comprueba que el enlace esté completo y que el archivo siga en su sitio."]],
@@ -2556,19 +2567,41 @@ function showNice(nice) {
   $("banner").querySelector(".note-body").appendChild(row);
 }
 
-let lastLaunch = () => launch(false);
-function retryWithCookies(browser, label) {
+/** Repite lo que falló, sea lo que sea (montar, preparar, retocar...): lo recuerda el servidor. */
+async function retryWithCookies(browser, label) {
   $("st_cookies").value = browser;
   saveForm();
   clearBanner($("banner"));
-  showBanner($("tip"), `Reintentando con las cookies de ${label}`,
-    "Queda guardado en Ajustes › YouTube. Si falla, cierra el navegador y vuelve a probar.");
-  lastLaunch();
+  try {
+    await post("/api/retry", { cookies: browser });
+    showBanner($("tip"), `Reintentando con las cookies de ${label}`,
+      "Queda guardado en Ajustes › YouTube. Si falla, cierra el navegador y vuelve a probar.");
+    go("trabajo");
+  } catch (error) {
+    showBanner($("banner"), "No se ha podido repetir", escapeHtml(error.message));
+  }
+}
+
+/** Un doble clic no lanza lo mismo dos veces. */
+const SENDING = new Set();
+async function once(name, work) {
+  if (SENDING.has(name)) return;
+  SENDING.add(name);
+  try { await work(); } finally { setTimeout(() => SENDING.delete(name), 700); }
+}
+
+/** La duración a medida puede quedar al revés: se dice antes de lanzar, no a mitad. */
+function durationsOk() {
+  const min = +$("min_duration").value, max = +$("max_duration").value;
+  if (!min || !max || min <= max) return true;
+  showBanner($("banner"), "La duración está al revés",
+    `Has puesto un mínimo de ${min} s y un máximo de ${max} s. Cámbialo en Ajustes, o elige una de las duraciones de «Crear».`);
+  return false;
 }
 
 /** Aviso del pipeline (Claude caido, falta una fuente...): no es un error. */
 function showNotice(event) {
-  showBanner($("tip"), event.titulo || "Aviso", escapeHtml(event.texto || ""));
+  showBanner($("tip"), escapeHtml(event.titulo || "Aviso"), escapeHtml(event.texto || ""));
 }
 
 function showBanner(node, title, body, dismissible = true) {
@@ -2935,9 +2968,10 @@ function startFresh() {
   refreshWork();
 }
 
-async function launch(review) {
+const launch = (review) => once("launch", () => launchNow(review));
+async function launchNow(review) {
   clearBanner($("banner"));
-  lastLaunch = () => launch(review);
+  if (!durationsOk()) return;
   const busy = STATE === "running";
   if (!(await downloadNeeded())) return;
   try {
@@ -3170,14 +3204,15 @@ async function saveReview(quiet) {
   }
 }
 
-async function renderFromPlan(only) {
+const renderFromPlan = (only) => once("plan", () => renderPlanNow(only));
+async function renderPlanNow(only) {
   if (!PLAN) return;
   if (!(await saveReview(true))) return;
   clearBanner($("banner"));
   try {
     const answer = await post("/api/plan/render", {
       ruta: PLAN.ruta, only, output: $("output").value.trim(),
-      podcast: $("podcast").value.trim(), delete_source: $("delete_source").checked,
+      podcast: $("podcast").value.trim(), delete_source: $("delete_source").checked, cookies: $("st_cookies").value,
     });
     if (answer.encolado) {
       showBanner($("tip"), "Añadido a la cola",
@@ -3202,7 +3237,8 @@ const ED = { src: null, data: null, dur: 0, trozos: [], sel: null, editing: -1, 
 const edVideo = $("ed-video");
 
 /** El botón "Elegir yo los momentos": descarga el pódcast y abre el editor. */
-async function prepareMoments() {
+const prepareMoments = () => once("launch", prepareNow);
+async function prepareNow() {
   clearBanner($("banner"));
   const podcast = $("podcast").value.trim();
   if (!podcast) {
@@ -3212,8 +3248,8 @@ async function prepareMoments() {
     return;
   }
   // Ya está preparado: no hace falta descargarlo otra vez.
-  if (ED.src && ED.src.origen === podcast && !$("editor-panel").hidden) { go("editor"); return; }
-  lastLaunch = prepareMoments;
+  if (ED.src && ED.mode !== "retoque" && ED.src.origen === podcast && !$("editor-panel").hidden) { go("editor"); return; }
+
   const busy = STATE === "running";
   try {
     const answer = await post("/api/run", { ...collect(false), prepare: true });
@@ -3249,9 +3285,13 @@ $("ed-silences").addEventListener("change", () => {
   try { localStorage.setItem("viralshorts.trozos.silencios", String($("ed-silences").checked)); } catch (e) {}
 });
 
+/** Qué pódcast es. La ruta sola no vale: todo lo descargado se guarda con el mismo nombre. */
+const edKey = (fuente) => [fuente.origen || "", fuente.ruta, Math.round(+fuente.duracion || 0)].join("|");
+
 async function openEditor(fuente) {
   if (!fuente || !fuente.ruta) return;
-  const same = ED.src && ED.src.ruta === fuente.ruta;
+  const key = edKey(fuente);
+  const same = ED.src && edKey(ED.src) === key;
   ED.src = fuente;
   $("editor-panel").hidden = false;
   $("nav-editor").hidden = false;
@@ -3260,13 +3300,13 @@ async function openEditor(fuente) {
   if (!same) {
     ED.data = null;
     ED.dur = +fuente.duracion || 0;
-    ED.trozos = edRestore(fuente.ruta);
-    ED.ignored = edRestoreIgnored(fuente.ruta);
+    ED.trozos = edRestore(key);
+    ED.ignored = edRestoreIgnored(key);
     ED.sel = null;
     ED.editing = -1;
     ED.view = 0;
     $("ed-msg").hidden = true;
-    edVideo.src = `/api/source?t=${encodeURIComponent(TOKEN)}&v=${encodeURIComponent(fuente.ruta)}`;
+    edVideo.src = `/api/source?t=${encodeURIComponent(TOKEN)}&v=${Date.now()}`;
     try {
       const response = await fetch("/api/source/info", { headers: AUTH });
       if (response.ok) ED.data = await response.json();
@@ -3279,7 +3319,7 @@ async function openEditor(fuente) {
     ED.mode = "trozos";
     ED.rt = null;
     ED.sel = null;
-    ED.trozos = edRestore(fuente.ruta);
+    ED.trozos = edRestore(key);
   }
   edApplyMode();
   $("ed-silences").checked = ED.mode === "retoque" && ED.rt ? ED.rt.silences : edSilencesWanted();
@@ -3297,12 +3337,11 @@ async function openEditor(fuente) {
   if (!ED.raf) ED.raf = requestAnimationFrame(edTick);
 }
 
-/** Cierra el editor. `forget` borra también los trozos guardados. */
-function closeEditor(forget) {
+/** Cierra el editor. Los trozos siguen guardados hasta que se montan bien. */
+function closeEditor() {
   edVideo.pause();
   edVideo.removeAttribute("src");
   edVideo.load();
-  if (forget && ED.src && ED.mode !== "retoque") edForget();
   ED.src = null;
   ED.mode = "trozos";
   ED.rt = null;
@@ -3314,24 +3353,28 @@ function closeEditor(forget) {
 
 // Los trozos se guardan en este ordenador: cerrar la ventana no los pierde.
 function edSave() {
-  try { localStorage.setItem("viralshorts.trozos", JSON.stringify({ ruta: ED.src && ED.src.ruta, trozos: ED.trozos, ignoradas: ED.ignored })); } catch (e) {}
+  try { localStorage.setItem("viralshorts.trozos", JSON.stringify({ clave: ED.src && edKey(ED.src), origen: ED.src && ED.src.origen, trozos: ED.trozos, ignoradas: ED.ignored })); } catch (e) {}
 }
-function edRestore(ruta) {
+function edRestore(key) {
   try {
     const saved = JSON.parse(localStorage.getItem("viralshorts.trozos") || "null");
-    if (saved && saved.ruta === ruta && Array.isArray(saved.trozos)) return saved.trozos.filter(t => t.length === 2);
+    if (saved && saved.clave === key && Array.isArray(saved.trozos)) return saved.trozos.filter(t => t.length === 2);
   } catch (e) {}
   return [];
 }
-function edRestoreIgnored(ruta) {
+function edRestoreIgnored(key) {
   try {
     const saved = JSON.parse(localStorage.getItem("viralshorts.trozos") || "null");
-    if (saved && saved.ruta === ruta && Array.isArray(saved.ignoradas)) return saved.ignoradas;
+    if (saved && saved.clave === key && Array.isArray(saved.ignoradas)) return saved.ignoradas;
   } catch (e) {}
   return [];
 }
-function edForget() {
-  try { localStorage.removeItem("viralshorts.trozos"); } catch (e) {}
+/** Los trozos de `origen` ya están montados: no hace falta guardarlos más. */
+function edForget(origen) {
+  try {
+    const saved = JSON.parse(localStorage.getItem("viralshorts.trozos") || "null");
+    if (saved && saved.origen === origen) localStorage.removeItem("viralshorts.trozos");
+  } catch (e) {}
 }
 
 // ---------------------------------------------------------------- pintar
@@ -3562,8 +3605,9 @@ function edPaintWords() {
   box.hidden = !show;
   if (!show) return;
   const text = $("ed-words-text");
-  if (text.dataset.key !== ED.rt.id + ":" + ED.rt.words.length) {
-    text.dataset.key = ED.rt.id + ":" + ED.rt.words.length;
+  const key = [ED.rt.id, ED.rt.words.length, ED.rt.version || 0].join(":");
+  if (text.dataset.key !== key) {
+    text.dataset.key = key;
     text.innerHTML = ED.rt.words.map((w, i) => `<button type="button" class="ed-w" data-i="${i}" tabindex="-1">${escapeHtml(w.text.trim())}</button>`).join(" ");
   }
   const [a, b] = ED.sel || [-1, -1];
@@ -3641,7 +3685,7 @@ function edTick() {
     edSetView(t - ED.span * 0.06);
   }
   if (ED.mode === "retoque" && ED.rt) {
-    const now = ED.rt.blocks.findIndex(b => t >= b.words[0].start - 0.05 && t <= b.words[b.words.length - 1].end + 0.05);
+    const now = ED.rt.blocks.findIndex(b => t >= b.a - 0.05 && t <= b.b + 0.05);
     const spoken = ED.rt.words.findIndex(w => t >= w.start && t <= w.end + 0.05);
     if (spoken !== ED.rt.spoken) {
       ED.rt.spoken = spoken;
@@ -3744,12 +3788,16 @@ async function edStartRetouch(id) {
   const clip = answer.clip;
   const detail = clip.detalle || {};
   const toWords = (list) => (list || []).map(([text, start, end]) => ({ text, start, end }));
-  // Las de ahora mandan; las de cuando salió completan lo que se recortó.
+  // Dentro del clip mandan las de ahora (lo borrado a mano no vuelve); fuera, las
+  // de cuando salió completan lo que se recortó. Igual que hace el servidor.
   const pool = toWords(detail.palabras);
-  toWords(detail.original).forEach(w => { if (!pool.some(p => Math.abs(p.start - w.start) < 0.02)) pool.push(w); });
+  toWords(detail.original).forEach(w => {
+    const middle = (w.start + w.end) / 2;
+    if (middle < clip.inicio || middle > clip.fin) pool.push(w);
+  });
   pool.sort((a, b) => a.start - b.start);
   ED.mode = "retoque";
-  ED.rt = { id, clip, words: pool, known: detail.transcrito || [clip.inicio, clip.fin], silences: detail.quitar_silencios !== false, dirty: false, key: "", blocks: [], now: -1 };
+  ED.rt = { id, clip, words: pool, known: detail.transcrito || [clip.inicio, clip.fin], silences: detail.quitar_silencios !== false, dirty: false, version: Date.now(), key: "", blocks: [], now: -1 };
   ED.trozos = [];
   ED.editing = -1;
   ED.sel = [clip.inicio, clip.fin];
@@ -3801,6 +3849,7 @@ function edSubBlocks() {
     }
     current.words.push(word);
   });
+  blocks.forEach(block => { block.a = block.words[0].start; block.b = block.words[block.words.length - 1].end; });
   return blocks;
 }
 
@@ -3812,12 +3861,12 @@ function edPaintSubs() {
   ED.rt.now = -1;
   const extends_ = edExtends();
   const rows = [];
-  if (extends_) rows.push(`<p class="ed-sub-note">Has alargado la parte elegida: al rehacer se escucha otra vez y salen los subtítulos nuevos. Si hay que corregir algo, retócalo después.</p>`);
+  if (extends_) rows.push(`<p class="ed-sub-note">Has alargado la parte elegida: al rehacer se escucha lo nuevo y se añaden sus subtítulos. Los de abajo se quedan como los dejes.</p>`);
   ED.rt.blocks.forEach((block, i) => {
-    const a = block.words[0].start, b = block.words[block.words.length - 1].end;
+    const { a, b } = block;
     rows.push(`<div class="ed-sub" data-i="${i}">
       <button type="button" class="t" title="Ver esta frase" data-a="${a}" data-b="${b}">${clock(a)}</button>
-      <textarea rows="1" spellcheck="true" aria-label="Subtítulo de ${clock(a)}" ${extends_ ? "disabled" : ""}>${escapeHtml(block.words.map(w => w.text).join(" "))}</textarea>
+      <textarea rows="1" spellcheck="true" aria-label="Subtítulo de ${clock(a)}">${escapeHtml(block.words.map(w => w.text).join(" "))}</textarea>
     </div>`);
   });
   if (!ED.rt.blocks.length && !extends_) rows.push(`<p class="ed-empty">En esta parte no se dice nada: sale sin subtítulos.</p>`);
@@ -3830,20 +3879,21 @@ $("ed-subs").addEventListener("input", (event) => {
   if (!row || !ED.rt) return;
   const block = ED.rt.blocks[+row.dataset.i];
   const tokens = event.target.value.trim().split(/\s+/).filter(Boolean);
-  if (!block || !tokens.length) return;
-  let fresh;
+  if (!block) return;
   if (tokens.length === block.words.length) {
     block.words.forEach((word, i) => { word.text = tokens[i]; });
-    fresh = block.words;
   } else {
-    const a = block.words[0].start, b = block.words[block.words.length - 1].end;
-    const step = (b - a) / tokens.length;
-    fresh = tokens.map((text, i) => ({ text, start: a + i * step, end: a + (i + 1) * step }));
-    const first = ED.rt.words.indexOf(block.words[0]);
-    ED.rt.words.splice(first, block.words.length, ...fresh);
+    // También sin ninguna palabra: borrar la frase entera la quita del vídeo.
+    const { a, b } = block;
+    const step = (b - a) / Math.max(1, tokens.length);
+    const fresh = tokens.map((text, i) => ({ text, start: a + i * step, end: a + (i + 1) * step }));
+    const at = block.words.length ? ED.rt.words.indexOf(block.words[0]) : ED.rt.words.findIndex(w => w.start >= a);
+    ED.rt.words.splice(at < 0 ? ED.rt.words.length : at, block.words.length, ...fresh);
     block.words = fresh;
   }
   ED.rt.dirty = true;
+  ED.rt.version++;
+  edPaintWords();
 });
 $("ed-subs").addEventListener("click", (event) => {
   const button = event.target.closest("button.t");
@@ -3867,7 +3917,8 @@ function edPaintRetouchBar() {
   $("ed-tally").textContent = "Arrastra los bordes azules para mover o alargar la parte elegida, y corrige los subtítulos a la derecha. Se rehace solo este short, en su sitio.";
 }
 
-async function edRemake() {
+const edRemake = () => once("remake", edRemakeNow);
+async function edRemakeNow() {
   if (!ED.rt || !ED.sel) return;
   clearBanner($("banner"));
   const { id, clip } = ED.rt;
@@ -3879,15 +3930,21 @@ async function edRemake() {
     publicacion: { title: $("ed-rt-titulo").value.trim(), hook: $("ed-rt-gancho").value.trim() },
     quitar_silencios: $("ed-silences").checked,
     delete_source: $("delete_source").checked,
+    cookies: $("st_cookies").value,
   };
   if (moved) body.rango = { inicio: Math.round(a * 100) / 100, fin: Math.round(b * 100) / 100 };
-  if (ED.rt.dirty && !edExtends()) {
+  if (ED.rt.dirty) {
     body.texto_palabras = edWordsIn(a, b).map(w => w.text).join(" ");
+    if (!body.texto_palabras && !edExtends()) {
+      showBanner($("banner"), "Has borrado todos los subtítulos",
+        "Deja al menos una palabra. Si no quieres subtítulos, apágalos en «Crear» y monta el trozo otra vez.");
+      return;
+    }
   }
   const busy = STATE === "running";
   try {
     const answer = await post("/api/short/remake", body);
-    closeEditor(false);
+    closeEditor();
     if (answer.encolado) {
       showBanner($("tip"), "Añadido a la cola", `El short se rehará en cuanto termine lo que hay en marcha (posición ${answer.posicion}).`);
     } else if (!busy) {
@@ -3918,7 +3975,8 @@ async function retouchShort(item) {
 }
 
 /** Abre un short en el editor (prepara su pódcast; si se borró, lo descarga). */
-async function editShort(item) {
+const editShort = (item) => once("edit", () => editNow(item));
+async function editNow(item) {
   const busy = STATE === "running";
   try {
     const answer = await post("/api/short/edit", { id: item.id, cookies: $("st_cookies").value });
@@ -3934,8 +3992,8 @@ async function editShort(item) {
   }
 }
 
-async function edRender() {
-  if (ED.mode === "retoque") return edRemake();
+const edRender = () => ED.mode === "retoque" ? edRemake() : once("launch", edRenderNow);
+async function edRenderNow() {
   if (!ED.src || !ED.trozos.length) return;
   clearBanner($("banner"));
   const busy = STATE === "running";
@@ -3944,7 +4002,7 @@ async function edRender() {
     const form = { ...collect(false), podcast: ED.src.origen || $("podcast").value.trim(), moments: ED.trozos, jumpcuts: $("ed-silences").checked };
     const answer = await post("/api/run", form);
     const count = ED.trozos.length;
-    closeEditor(true);
+    closeEditor();
     if (answer.encolado) {
       showBanner($("tip"), "Añadido a la cola",
         `Tus ${count === 1 ? "trozo se montará" : count + " trozos se montarán"} en cuanto termine lo que hay en marcha (posición ${answer.posicion}).`);
@@ -4075,7 +4133,7 @@ $("ed-preview").addEventListener("click", () => { if (ED.sel) edPlayRange(ED.sel
 $("ed-render").addEventListener("click", edRender);
 $("ed-close").addEventListener("click", () => {
   const back = ED.mode === "retoque" ? "biblioteca" : "crear";
-  closeEditor(false);
+  closeEditor();
   go(back);
 });
 
@@ -4217,7 +4275,8 @@ function applyProfile(data) {
   Object.keys(STYLE).forEach(k => { if (data[k] !== undefined) $(k).value = data[k]; });
   syncLook();
   refreshClipsUnit();
-  updateEta();
+  presetFromFields();
+  paintLlm();
   paintPhone();
   paintSteps(null);
   refreshModelNote();
@@ -4581,6 +4640,8 @@ $("help").addEventListener("click", (event) => { if (event.target === $("help"))
 $("clear").addEventListener("click", () => {
   $("podcast").value = "";
   $("background").value = "";
+  document.querySelectorAll(".bg-extra").forEach(row => row.remove());
+  saveBgExtras();
   refreshPreview("podcast");
   refreshPreview("background");
   saveForm();
@@ -4833,7 +4894,7 @@ function buildCard(item) {
   card.className = "result";
   const src = `/api/video?f=${encodeURIComponent(item.id)}&t=${encodeURIComponent(TOKEN)}&v=${item.mtime || 0}#t=0.1`;
   card.innerHTML = `
-    <video controls preload="metadata" src="${src}"></video>
+    <video controls preload="none" src="${src}"></video>
     <div class="meta">
       ${item.gancho ? `<div class="hook" title="${escapeAttr(item.gancho)}">${escapeHtml(item.gancho)}</div>` : ""}
       <h3>${escapeHtml(item.titulo || item.fichero)}</h3>
@@ -4842,6 +4903,13 @@ function buildCard(item) {
     </div>
     <div class="foot"></div>`;
   const foot = card.querySelector(".foot");
+  // La portada es una imagen y el vídeo no se toca hasta darle a reproducir: con
+  // muchos shorts, cargarlos todos ocupaba las conexiones y la aplicación se quedaba parada.
+  const video = card.querySelector("video");
+  const cover = new Image();
+  cover.onload = () => { video.poster = cover.src; };
+  cover.onerror = () => { video.preload = "metadata"; };   // sin portada, como antes
+  cover.src = `/api/video?f=${encodeURIComponent(item.id.replace(/\.[^.]+$/, ".jpg"))}&t=${encodeURIComponent(TOKEN)}&v=${item.mtime || 0}`;
 
   if (item.pie || item.titulo) {
     const copy = iconButton("Copiar texto", "copy", true);
@@ -4952,6 +5020,7 @@ async function openRetouch(item, answer) {
   $("rt-style").value = clip.estilo || "";
   $("rt-titulo").value = clip.titulo || "";
   $("rt-gancho").value = clip.gancho || "";
+  $("rt-msg").hidden = true;
   rtPaintLength();
   $("retouch").showModal();
   document.body.classList.add("modal-open");
@@ -4989,8 +5058,10 @@ function rtPaintLength() {
 }
 ["rt-cut-start", "rt-cut-end"].forEach(id => $(id).addEventListener("input", rtPaintLength));
 
-async function remakeShort() {
+const remakeShort = () => once("remake", remakeNow);
+async function remakeNow() {
   if (!RT) return;
+  $("rt-msg").hidden = true;
   const { item, clip } = RT;
   const cut = rtCuts();
   const body = {
@@ -4999,6 +5070,7 @@ async function remakeShort() {
     estilo: $("rt-style").value,
     publicacion: { title: $("rt-titulo").value.trim(), hook: $("rt-gancho").value.trim() },
     delete_source: $("delete_source").checked,
+    cookies: $("st_cookies").value,
   };
   const text = $("rt-text").value.trim();
   if (!$("rt-text").disabled && text && text !== String(clip.palabras || "").trim()) body.texto_palabras = text;
@@ -5011,7 +5083,9 @@ async function remakeShort() {
         ? `Se rehará en cuanto termine lo que hay en marcha (posición ${answer.posicion}).`
         : "Suele tardar menos de un minuto. Lo verás aquí mismo cuando termine.");
   } catch (error) {
-    showBanner($("banner"), "No se ha podido rehacer", escapeHtml(error.message));
+    // Dentro del diálogo: un aviso en la página quedaría tapado por él.
+    $("rt-msg").textContent = "No se ha podido rehacer: " + error.message;
+    $("rt-msg").hidden = false;
   } finally {
     $("rt-go").disabled = false;
   }
@@ -5135,28 +5209,41 @@ async function ypGo() {
     $("yp-msg").textContent = "Elige una fecha que aún no haya pasado.";
     return;
   }
+  if (YP.running || !YP.items.length) return;
+  // Copia de lo marcado: tocar las casillas mientras se sube no cambia el orden.
+  const items = [...YP.items];
   YP.running = true;
   YP.stop = false;
-  $("yp-go").disabled = true;
+  ypLock(true);
   let done = 0;
   try {
-    for (let i = 0; i < YP.items.length && !YP.stop; i++) {
-      $("yp-msg").textContent = YP.items.length > 1 ? `Subiendo ${i + 1} de ${YP.items.length}… Puede tardar un rato.` : "Subiendo… Puede tardar un rato.";
-      await post("/api/youtube/upload", { id: YP.items[i].id, privacidad: $("yt-privacy").value, publicar_en: dates[i] });
+    for (let i = 0; i < items.length && !YP.stop; i++) {
+      $("yp-msg").textContent = items.length > 1 ? `Subiendo ${i + 1} de ${items.length}… Puede tardar un rato.` : "Subiendo… Puede tardar un rato.";
+      await post("/api/youtube/upload", { id: items[i].id, privacidad: $("yt-privacy").value, publicar_en: dates[i] });
       done++;
+      // El subido sale de la lista: si el siguiente falla, reintentar no lo repite.
+      YP.all = YP.all.filter(item => item.id !== items[i].id);
+      YP.picked.delete(items[i].id);
     }
     closeYtPlan();
-    if (YP.items.length > 1 || dates[0]) {
+    if (items.length > 1 || dates[0]) {
       showBanner($("tip"), dates[0] ? "Programado en YouTube" : "Subido a YouTube",
         `${done === 1 ? "1 short subido" : done + " shorts subidos"}${dates[0] ? ": se publican solos en su fecha" : ""}.`);
     }
   } catch (error) {
-    $("yp-msg").textContent = (done ? `Se ${done === 1 ? "ha subido 1" : "han subido " + done} de ${YP.items.length}. ` : "") + `No se ha podido seguir: ${error.message}`;
+    $("yp-msg").textContent = (done ? `Se ${done === 1 ? "ha subido 1" : "han subido " + done} de ${items.length}. ` : "") + `No se ha podido seguir: ${error.message}`;
+    // Los que quedan se programan desde la fecha que le tocaba al primero de ellos.
+    if (done && dates[done]) $("yp-date").value = localInputValue(new Date(dates[done]));
   } finally {
     YP.running = false;
+    ypLock(false);
     ypPaint();
     loadLibrary();
   }
+}
+
+function ypLock(on) {
+  $("yt-plan").querySelectorAll("input, select, .yp-quick button, #yp-pick-all, #yp-go").forEach(el => { el.disabled = on; });
 }
 
 function closeYtPlan() {
@@ -5189,6 +5276,7 @@ function startRename(card, item) {
   const save = async () => {
     const value = input.value.trim();
     if (!value) return;
+    if (value === item.titulo) { cancel(); return; }
     try {
       await post("/api/short/rename", { id: item.id, titulo: value });
       await loadLibrary();
@@ -5218,24 +5306,33 @@ function escapeAttr(text) {
 // ===========================================================================
 const events = new EventSource("/api/events?t=" + encodeURIComponent(TOKEN));
 
+// `hello` llega al abrir y también cada vez que la conexión se corta y vuelve. A
+// partir de la segunda solo se pone al día: nada de saltar de pantalla, repetir
+// avisos ni repintar encima de lo que se esté escribiendo.
+let greeted = false;
+let JOB = { podcast: "", trozos: 0 };
+
 events.onmessage = (message) => {
   const event = JSON.parse(message.data);
   switch (event.type) {
     case "hello":
       setStatus(event.status);
-      if (event.log && event.log.length) {
+      if (event.log && event.log.length && (!greeted || event.status === "running")) {
         $("progress-panel").hidden = false;
         $("log").textContent = "";
         event.log.forEach(appendLog);
       }
       STEPS_NOW = event.elegir ? PREP_STEPS : STEPS;
       renderQueue(event.queue || []);
-      if (event.plan) renderReview(event.plan);
-      if (event.fuente) openEditor(event.fuente);
+      if (event.plan && !(greeted && PLAN && PLAN.ruta === event.plan.ruta)) renderReview(event.plan);
+      if (event.fuente && (!greeted || !ED.src || edKey(ED.src) !== edKey(event.fuente))) openEditor(event.fuente);
       renderClips(event.clips || []);
-      (event.notices || []).forEach(showNotice);
+      clearLive();
       (event.live || []).forEach(addLive);
       loadLibrary();
+      if (greeted) { refreshWork(); break; }
+      greeted = true;
+      (event.notices || []).forEach(showNotice);
       if (event.env && event.env.output_dir) {
         $("output").placeholder = event.env.output_dir;
         $("output-hint").textContent = `Si lo dejas vacío se usa ${event.env.output_dir}. Cada ejecución crea su propia subcarpeta.`;
@@ -5268,6 +5365,7 @@ events.onmessage = (message) => {
       setStatus(event.status);
       if (event.status === "running") {
         lastError = "";
+        JOB = { podcast: event.podcast || "", trozos: event.trozos || 0 };
         $("log").textContent = "";
         clearLive();
         $("progress-panel").hidden = false;
@@ -5327,6 +5425,7 @@ events.onmessage = (message) => {
       $("bar").style.width = "100%";
       $("pct").textContent = "100%";
       loadLibrary();
+      if (JOB.trozos && event.ok > 0 && event.ok === event.total) edForget(JOB.podcast);
       if (event.ok > 0) {
         notifyIfAway({ tipo: "listo", ok: event.ok, total: event.total });
         showBanner($("tip"), `Listo: ${event.ok} de ${event.total} shorts`,
