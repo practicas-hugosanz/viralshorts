@@ -77,12 +77,18 @@ pub fn project_root() -> PathBuf {
     }
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         for candidate in dir.ancestors().take(4) {
-            if candidate.join("config.yaml").is_file() || candidate.join("bin").is_dir() {
+            if candidate.join("config.yaml").is_file() || has_our_tools(&candidate.join("bin")) {
                 return candidate.to_path_buf();
             }
         }
     }
     data_dir()
+}
+
+/// Un `bin/` cualquiera no vale (los hay en muchas carpetas): tiene que ser el
+/// que llena la instalacion.
+fn has_our_tools(bin: &Path) -> bool {
+    ["models", "whisper", "whisper-cuda", "whisper-vulkan", "ffmpeg", "yt-dlp.exe", "yt-dlp"].iter().any(|name| bin.join(name).exists())
 }
 
 /// `%LOCALAPPDATA%\viralshorts` (o el equivalente en otros sistemas).
@@ -218,6 +224,34 @@ fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<
         stdout: out.join().unwrap_or_default(),
         stderr: err.join().unwrap_or_default(),
     })
+}
+
+/// Lineas de la salida de otro programa. `BufRead::lines` se para en el primer
+/// byte que no es UTF-8 (un titulo raro, una ruta con tilde en la consola de
+/// Windows) y el resto de la salida se pierde; aqui se sustituye y se sigue.
+pub fn lossy_lines(source: impl Read) -> impl Iterator<Item = String> {
+    let mut reader = BufReader::new(source);
+    std::iter::from_fn(move || {
+        let mut bytes = Vec::new();
+        match reader.read_until(b'\n', &mut bytes) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => {
+                while bytes.last().is_some_and(|b| matches!(b, b'\n' | b'\r')) {
+                    bytes.pop();
+                }
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            }
+        }
+    })
+}
+
+/// Todo lo que escribe un programa, sin perderlo por un byte raro.
+fn read_lossy(source: Option<impl Read>) -> String {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = source {
+        let _ = pipe.read_to_end(&mut bytes);
+    }
+    text(&bytes)
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -396,18 +430,12 @@ pub fn run(args: &[String], cwd: Option<&Path>, total_duration: Option<f64>, des
     let mut child = cmd.spawn().map_err(|e| FfmpegError(format!("No se pudo lanzar ffmpeg: {e}")))?;
 
     // stderr en su propio hilo: si se llena mientras se lee stdout, ffmpeg se bloquea.
-    let mut stderr_pipe = child.stderr.take();
-    let stderr_reader = thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(pipe) = stderr_pipe.as_mut() {
-            let _ = pipe.read_to_string(&mut buf);
-        }
-        buf
-    });
+    let stderr_pipe = child.stderr.take();
+    let stderr_reader = thread::spawn(move || read_lossy(stderr_pipe));
 
     let show = total_duration.is_some_and(|d| d > 0.0) && progress::mode() != progress::Mode::Off;
     if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().map_while(std::result::Result::ok) {
+        for line in lossy_lines(stdout) {
             if !show {
                 continue;
             }
@@ -481,14 +509,8 @@ pub fn decode_audio_chunks(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| FfmpegError(format!("No se pudo lanzar ffmpeg: {e}")))?;
-    let mut stderr_pipe = child.stderr.take();
-    let stderr_reader = thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(pipe) = stderr_pipe.as_mut() {
-            let _ = pipe.read_to_string(&mut buf);
-        }
-        buf
-    });
+    let stderr_pipe = child.stderr.take();
+    let stderr_reader = thread::spawn(move || read_lossy(stderr_pipe));
 
     let mut stdout = child.stdout.take().expect("stdout encauzado");
     let mut bytes = vec![0u8; chunk_samples * 2];
@@ -710,6 +732,23 @@ mod tests {
 
     fn sonda(video: Value) -> Value {
         json!({"format": {"duration": "61.5"}, "streams": [video, {"codec_type": "audio"}]})
+    }
+
+    #[test]
+    fn una_linea_que_no_es_utf8_no_corta_la_lectura() {
+        let salida: &[u8] = b"uno\nCami\xf3n.mp4\r\ntres";
+        assert_eq!(lossy_lines(salida).collect::<Vec<_>>(), ["uno", "Cami\u{fffd}n.mp4", "tres"]);
+    }
+
+    #[test]
+    fn un_bin_cualquiera_no_es_la_carpeta_de_datos() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("otra-cosa.exe"), b"x").unwrap();
+        assert!(!has_our_tools(&bin));
+        std::fs::create_dir_all(bin.join("models")).unwrap();
+        assert!(has_our_tools(&bin));
     }
 
     #[test]

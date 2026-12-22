@@ -26,6 +26,13 @@ pub fn load(root: &Path) -> Vec<Value> {
     std::fs::read_to_string(path(root)).ok().and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok()).unwrap_or_default()
 }
 
+/// Mirar los canales tarda (una consulta por canal) y mientras tanto se puede
+/// seguir o quitar otro: leer, cambiar y guardar va siempre con este cerrojo.
+fn editing() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn save(root: &Path, channels: &[Value]) -> Result<(), String> {
     std::fs::write(path(root), serde_json::to_string_pretty(channels).unwrap_or_default()).map_err(|e| format!("No se pudo guardar la lista de canales: {e}"))
 }
@@ -52,11 +59,11 @@ pub fn follow(root: &Path, url: &str, form: &Value, list: Lister) -> Result<Valu
     if !url.starts_with("https://") || !url.contains("youtube.com/") {
         return Err("Pega el enlace de un canal de YouTube (https://www.youtube.com/@canal).".into());
     }
-    if form["background"].as_str().unwrap_or("").trim().is_empty() {
+    let without_background = matches!(form["style"]["layout_mode"].as_str(), Some("full" | "fit" | "duo" | "stream"));
+    if !without_background && form["background"].as_str().unwrap_or("").trim().is_empty() {
         return Err("Elige antes el video de fondo en Crear: los episodios se montaran con el.".into());
     }
-    let mut channels = load(root);
-    if channels.iter().any(|c| same_channel(c["url"].as_str().unwrap_or(""), url)) {
+    if load(root).iter().any(|c| same_channel(c["url"].as_str().unwrap_or(""), url)) {
         return Err("Ya sigues ese canal.".into());
     }
     let videos = list(url)?;
@@ -68,16 +75,21 @@ pub fn follow(root: &Path, url: &str, form: &Value, list: Lister) -> Result<Valu
         "url": url,
         "nombre": name,
         "ajustes": form,
-        "vistos": videos.iter().map(|(id, _, _)| id).collect::<Vec<_>>(),
+        // Un estreno anunciado (sin duracion aun) no esta visto: saldra despues.
+        "vistos": videos.iter().filter(|(_, _, seconds)| *seconds > 0.0).map(|(id, _, _)| id).collect::<Vec<_>>(),
         "ultimo": videos[0].1,
         "encolados": 0,
     });
-    channels.push(entry.clone());
+    let _guard = editing();
+    let mut channels = load(root);
+    channels.retain(|c| !same_channel(c["url"].as_str().unwrap_or(""), url));
+    channels.push(entry);
     save(root, &channels)?;
     Ok(json!({"url": url, "nombre": name, "ultimo": videos[0].1}))
 }
 
 pub fn unfollow(root: &Path, url: &str) -> Result<(), String> {
+    let _guard = editing();
     let mut channels = load(root);
     let before = channels.len();
     channels.retain(|c| !same_channel(c["url"].as_str().unwrap_or(""), url));
@@ -95,10 +107,9 @@ fn channel_name(url: &str) -> String {
 /// Mira todos los canales. Devuelve un formulario por episodio nuevo (listo
 /// para la cola) y apunta lo visto. Un canal que falla no para a los demas.
 pub fn check(root: &Path, list: Lister) -> Vec<Value> {
-    let mut channels = load(root);
     let mut jobs = Vec::new();
-    for channel in channels.iter_mut() {
-        let url = channel["url"].as_str().unwrap_or("").to_string();
+    for followed in load(root) {
+        let url = followed["url"].as_str().unwrap_or("").to_string();
         let videos = match list(&url) {
             Ok(videos) => videos,
             Err(error) => {
@@ -106,10 +117,16 @@ pub fn check(root: &Path, list: Lister) -> Vec<Value> {
                 continue;
             }
         };
+        // Se vuelve a leer: puede haber cambiado mientras se miraba.
+        let _guard = editing();
+        let mut channels = load(root);
+        let Some(channel) = channels.iter_mut().find(|c| c["url"] == followed["url"]) else { continue };
         let seen: Vec<String> = channel["vistos"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
         // Del mas viejo al mas nuevo: la cola respeta el orden de publicacion.
         for (id, title, seconds) in videos.iter().rev().filter(|(id, _, _)| !seen.contains(id)) {
-            if *seconds > 0.0 && *seconds < MIN_EPISODE_SECONDS {
+            // Sin duracion es un estreno o un directo que aun no ha terminado:
+            // no se puede montar, y tampoco se da por visto.
+            if *seconds < MIN_EPISODE_SECONDS {
                 continue;
             }
             let mut form = channel["ajustes"].clone();
@@ -123,13 +140,13 @@ pub fn check(root: &Path, list: Lister) -> Vec<Value> {
             channel["ultimo"] = json!(title);
         }
         // Se recuerdan los de ahora y algunos de antes (por si el canal reordena).
-        let mut remembered: Vec<String> = videos.iter().map(|(id, _, _)| id.clone()).collect();
+        let mut remembered: Vec<String> = videos.iter().filter(|(_, _, seconds)| *seconds > 0.0).map(|(id, _, _)| id.clone()).collect();
         let older: Vec<String> = seen.into_iter().filter(|id| !remembered.contains(id)).take(LOOK_AT * 4).collect();
         remembered.extend(older);
         channel["vistos"] = json!(remembered);
-    }
-    if let Err(error) = save(root, &channels) {
-        log::warn!("{error}");
+        if let Err(error) = save(root, &channels) {
+            log::warn!("{error}");
+        }
     }
     jobs
 }
@@ -174,6 +191,41 @@ mod tests {
         assert!(check(dir.path(), &lista).is_empty(), "no se encola dos veces");
         assert_eq!(summary(dir.path())[0]["encolados"], 2);
         assert_eq!(summary(dir.path())[0]["ultimo"], "Episodio 3");
+    }
+
+    #[test]
+    fn un_estreno_anunciado_se_monta_cuando_sale() {
+        let dir = tempfile::tempdir().unwrap();
+        let ahora = RefCell::new(vec![("a".to_string(), "Episodio 1".to_string(), 3600.0)]);
+        let lista = |_: &str| Ok(ahora.borrow().clone());
+        follow(dir.path(), "https://www.youtube.com/@x", &form(), &lista).unwrap();
+        ahora.borrow_mut().insert(0, ("b".into(), "Estreno".into(), 0.0));
+        assert!(check(dir.path(), &lista).is_empty(), "aun no se puede descargar");
+        ahora.borrow_mut()[0].2 = 3000.0;
+        assert_eq!(check(dir.path(), &lista).len(), 1);
+    }
+
+    #[test]
+    fn dejar_de_seguir_mientras_se_mira_no_se_deshace() {
+        let dir = tempfile::tempdir().unwrap();
+        let lista = |_: &str| Ok(vec![("a".into(), "E".into(), 3600.0)]);
+        follow(dir.path(), "https://www.youtube.com/@x", &form(), &lista).unwrap();
+        follow(dir.path(), "https://www.youtube.com/@y", &form(), &lista).unwrap();
+        let quitando = |url: &str| {
+            let _ = unfollow(dir.path(), "https://www.youtube.com/@x");
+            lista(url)
+        };
+        check(dir.path(), &quitando);
+        let quedan: Vec<Value> = load(dir.path());
+        assert_eq!((quedan.len(), quedan[0]["nombre"].as_str()), (1, Some("@y")));
+    }
+
+    #[test]
+    fn sin_fondo_se_puede_seguir_si_la_composicion_no_lo_usa() {
+        let dir = tempfile::tempdir().unwrap();
+        let lista = |_: &str| Ok(vec![("a".into(), "E".into(), 3600.0)]);
+        let solo = json!({"podcast": "", "background": "", "style": {"layout_mode": "full"}});
+        assert!(follow(dir.path(), "https://www.youtube.com/@x", &solo, &lista).is_ok());
     }
 
     #[test]

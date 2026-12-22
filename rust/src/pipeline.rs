@@ -592,13 +592,18 @@ fn whole_video(cfg: &Config, podcast: SourceVideo, background: SourceVideo, extr
         );
     }
     progress::stage("analisis", "Analizando el audio");
-    let energy = audio_energy::analyse(&podcast.path, podcast.duration).map_err(|e| e.to_string())?;
+    let energy = audio_energy::analyse(&podcast.path, podcast.duration).unwrap_or_else(|e| {
+        log::warn!("Sin analisis del audio ({e}).");
+        audio_energy::track_from_db(&[], podcast.duration, 0.0)
+    });
     progress::stage("transcripcion", "Transcribiendo el vídeo");
     let engine = WhisperCpp::discover(&ffmpeg::project_root()).map_err(|e| e.to_string())?;
     let mut transcriber = Transcriber::new(cfg.transcribe.clone(), &cfg.paths.cache_dir, Box::new(engine)).map_err(|e| e.to_string())?;
     // Sin voz (musica, un plano sin hablar) tambien vale: sale sin subtitulos.
-    let words: Vec<crate::words::Word> = match transcriber.transcribe(&podcast.path, podcast.duration) {
-        Ok(transcript) => transcript.segments.into_iter().flat_map(|s| s.words).collect(),
+    let heard = if has_audio(&podcast.path) { transcriber.transcribe(&podcast.path, podcast.duration).map(Some) } else { Ok(None) };
+    let words: Vec<crate::words::Word> = match heard {
+        Ok(None) => Vec::new(),
+        Ok(Some(transcript)) => transcript.segments.into_iter().flat_map(|s| s.words).collect(),
         Err(error) if error.is_no_speech() => Vec::new(),
         Err(error) => return Err(error.to_string()),
     };
@@ -613,10 +618,16 @@ fn whole_video(cfg: &Config, podcast: SourceVideo, background: SourceVideo, extr
     Ok(Selection { clips, podcast, background, extra_backgrounds, judge, energy })
 }
 
+/// El video tiene pista de sonido (si no se puede saber, se supone que si).
+fn has_audio(path: &Path) -> bool {
+    ffmpeg::probe(path).map_or(true, |info| info.has_audio)
+}
+
 /// El video de fondo y, si se pidieron varios, los demas.
 fn fetch_backgrounds(args: &Args, cfg: &Config, work_dir: &Path, podcast: &SourceVideo) -> Result<(SourceVideo, Vec<SourceVideo>), String> {
-    let wanted = split_backgrounds(args.background.as_deref().unwrap_or(""));
-    // "Solo el podcast" y "Dos personas" no usan fondo: no hace falta pedirlo.
+    // "Solo el podcast" y "Dos personas" no usan fondo: ni se pide ni se
+    // descarga el que quedase puesto de otra composicion.
+    let wanted = if layout_needs_background(cfg) { split_backgrounds(args.background.as_deref().unwrap_or("")) } else { Vec::new() };
     let background = match wanted.first() {
         Some(first) => download::fetch(first, &work_dir.join("background"), &cfg.download).map_err(|e| e.to_string())?,
         None if !layout_needs_background(cfg) => podcast.clone(),
@@ -649,7 +660,7 @@ fn refine_clips(cfg: &Config, podcast: &Path, duration: f64, clips: &mut [Window
         refine.beam_size = refine.beam_size.max(5);
         let engine = WhisperCpp::discover(&ffmpeg::project_root()).map_err(|e| e.to_string())?;
         let mut transcriber = Transcriber::new(refine, &cfg.paths.cache_dir, Box::new(engine)).map_err(|e| e.to_string())?;
-        let regions: Vec<(f64, f64)> = clips.iter().map(|c| ((c.start - 1.0).max(0.0), (c.end + 1.0).min(duration))).collect();
+        let regions = clip_regions(clips, duration);
         let transcript = transcriber.transcribe_regions(podcast, duration, &regions).map_err(|e| e.to_string())?;
         // Una pasada que devuelve la mitad de las palabras ha ido mal.
         Ok(words_per_clip(&transcript, clips, |found, clip| found * 2 >= clip.words.len()))
@@ -716,6 +727,23 @@ pub fn split_backgrounds(text: &str) -> Vec<String> {
     text.split(['|', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
 }
 
+/// Lo que hay que escuchar para tener el texto de unos clips, con un segundo de
+/// margen. Los tramos que se pisan (dos trozos seguidos) se juntan: escuchados
+/// por separado, las palabras del borde saldrian dos veces.
+pub fn clip_regions(clips: &[Window], duration: f64) -> Vec<(f64, f64)> {
+    let limit = if duration > 0.0 { duration } else { f64::MAX };
+    let mut regions: Vec<(f64, f64)> = clips.iter().map(|c| ((c.start - 1.0).max(0.0), (c.end + 1.0).min(limit))).collect();
+    regions.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(regions.len());
+    for (start, end) in regions {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
 /// Por clip: sus palabras nuevas y su texto, o None si la pasada no valio.
 type ClipWords = Vec<Option<(Vec<crate::words::Word>, String)>>;
 
@@ -734,7 +762,8 @@ fn words_per_clip(
                 all.iter().filter(|w| w.start >= clip.start - 0.25 && w.end <= clip.end + 0.25).map(|w| (*w).clone()).collect();
             words.sort_by(|a, b| a.start.total_cmp(&b.start));
             words.dedup_by(|a, b| (a.start - b.start).abs() < 0.05 && a.text == b.text);
-            (words.len() >= 3 && enough(words.len(), clip)).then(|| {
+            // Un trozo elegido a mano puede decir solo una o dos palabras.
+            (!words.is_empty() && enough(words.len(), clip)).then(|| {
                 let text = words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
                 (words, text)
             })
@@ -775,7 +804,7 @@ fn translate_clips(cfg: &Config, podcast: &Path, duration: f64, clips: &mut [Win
             settings.corrections.clear(); // estan escritas para el idioma original
             let engine = WhisperCpp::discover(&ffmpeg::project_root()).map_err(|e| e.to_string())?;
             let mut transcriber = Transcriber::new(settings, &cfg.paths.cache_dir, Box::new(engine)).map_err(|e| e.to_string())?;
-            let regions: Vec<(f64, f64)> = clips.iter().map(|c| ((c.start - 1.0).max(0.0), (c.end + 1.0).min(duration))).collect();
+            let regions = clip_regions(clips, duration);
             let transcript = transcriber.transcribe_regions(podcast, duration, &regions).map_err(|e| e.to_string())?;
             // Traducido salen menos palabras que en espanol: basta con un tercio.
             Ok(words_per_clip(&transcript, clips, |found, clip| found * 3 >= clip.words.len()))
@@ -929,10 +958,13 @@ fn run_manual(args: &Args, cfg: &Config, work_dir: &Path, output_dir: &Path, mom
         progress::stage("transcripcion", "Transcribiendo los trozos elegidos");
         let engine = WhisperCpp::discover(&ffmpeg::project_root()).map_err(|e| e.to_string())?;
         let mut transcriber = Transcriber::new(cfg.transcribe.clone(), &cfg.paths.cache_dir, Box::new(engine)).map_err(|e| e.to_string())?;
-        let regions: Vec<(f64, f64)> = clips.iter().map(|c| ((c.start - 1.0).max(0.0), (c.end + 1.0).min(podcast.duration))).collect();
+        let regions = clip_regions(&clips, podcast.duration);
         // Un trozo sin voz (musica, un silencio) se monta igual, sin subtitulos.
-        let found_words = match transcriber.transcribe_regions(&podcast.path, podcast.duration, &regions) {
-            Ok(transcript) => words_per_clip(&transcript, &clips, |_, _| true),
+        let with_audio = has_audio(&podcast.path);
+        let heard = if with_audio { transcriber.transcribe_regions(&podcast.path, podcast.duration, &regions).map(Some) } else { Ok(None) };
+        let found_words = match heard {
+            Ok(None) => vec![None; clips.len()],
+            Ok(Some(transcript)) => words_per_clip(&transcript, &clips, |_, _| true),
             Err(error) if error.is_no_speech() => vec![None; clips.len()],
             Err(error) => return Err(error.to_string()),
         };
@@ -942,8 +974,10 @@ fn run_manual(args: &Args, cfg: &Config, work_dir: &Path, output_dir: &Path, mom
                 clip.text = text;
             }
         }
-        refine_clips(cfg, &podcast.path, podcast.duration, &mut clips);
-        translate_clips(cfg, &podcast.path, podcast.duration, &mut clips, &mut judge);
+        if with_audio {
+            refine_clips(cfg, &podcast.path, podcast.duration, &mut clips);
+            translate_clips(cfg, &podcast.path, podcast.duration, &mut clips, &mut judge);
+        }
         Ok((clips, podcast, background, extra_backgrounds))
     })();
     let (clips, podcast, background, extra_backgrounds) = match chosen {
@@ -1072,7 +1106,7 @@ fn config_from_plan(saved: &plan::Plan, args: &Args) -> Result<Config, ConfigErr
 fn plan_sources(saved: &plan::Plan, cfg: &Config, work_dir: &Path) -> Result<(Source, Source, Vec<Source>), String> {
     let mut podcast = Source::from(&saved.podcast);
     // Un plan sin fondo (composicion sin fondo): se usa el propio podcast.
-    let own_background = !(saved.background.ruta.is_empty() && saved.background.url.is_empty());
+    let own_background = layout_needs_background(cfg) && !(saved.background.ruta.is_empty() && saved.background.url.is_empty());
     let mut background = Source::from(if own_background { &saved.background } else { &saved.podcast });
     let mut extra: Vec<Source> = saved.extra_backgrounds.iter().map(Source::from).collect();
     let mut sources: Vec<(&mut Source, String, &str)> = vec![(&mut podcast, "podcast".into(), "podcast")];
@@ -1081,7 +1115,9 @@ fn plan_sources(saved: &plan::Plan, cfg: &Config, work_dir: &Path) -> Result<(So
     }
     sources.extend(extra.iter_mut().enumerate().map(|(i, s)| (s, format!("background_{}", i + 2), "video de fondo")));
     for (source, base, label) in sources {
-        if source.path.is_file() {
+        // Que el fichero exista no basta: en la carpeta de trabajo todos los
+        // podcast se llaman igual, y puede ser ya el de otro montaje.
+        if download::still_the_same(&source.path, &source.url) {
             continue;
         }
         // Lo normal es que se borrase al terminar el montaje anterior para no
@@ -1090,7 +1126,7 @@ fn plan_sources(saved: &plan::Plan, cfg: &Config, work_dir: &Path) -> Result<(So
             return Err(format!("El {label} ya no esta en {}. Vuelve a elegirlo y monta de nuevo.", source.path.display()));
         }
         progress::stage("descarga", "Descargando los videos");
-        log::info!("El {label} ya no esta en el disco: se vuelve a descargar.");
+        log::info!("El {label} ya no esta en el disco (o el que hay es de otro montaje): se vuelve a descargar.");
         let video = download::fetch(&source.url, &work_dir.join(base), &cfg.download).map_err(|e| format!("No se pudo volver a descargar el {label}: {e}"))?;
         source.path = video.path;
     }
@@ -1158,8 +1194,20 @@ fn run_remake(args: &Args, path: &Path, cfg: &mut Config, work_dir: &Path, start
     report_results(&results, 1, started.elapsed().as_secs_f64())
 }
 
-/// Vuelve a escuchar todo el tramo de un clip (se ha alargado en el editor) y
-/// le pone sus palabras. Un tramo sin voz se queda sin subtitulos.
+/// Las palabras de un clip alargado: en lo que ya tenia, las suyas (con las
+/// correcciones hechas a mano); en lo nuevo, las recien escuchadas.
+pub fn keep_corrected(old: &[crate::words::Word], fresh: Vec<crate::words::Word>) -> Vec<crate::words::Word> {
+    let (Some(first), Some(last)) = (old.first(), old.last()) else { return fresh };
+    let (from, to) = (first.start, last.end);
+    let middle = |w: &crate::words::Word| (w.start + w.end) / 2.0;
+    let mut words: Vec<_> = fresh.into_iter().filter(|w| middle(w) < from || middle(w) > to).collect();
+    words.extend(old.iter().cloned());
+    words.sort_by(|a, b| a.start.total_cmp(&b.start));
+    words
+}
+
+/// Escucha el tramo de un clip que se ha alargado en el editor y le pone las
+/// palabras que faltaban. Un tramo sin voz se queda sin subtitulos.
 fn retranscribe_clip(cfg: &Config, podcast: &Source, clip: &mut Window) -> Result<(), String> {
     let engine = WhisperCpp::discover(&ffmpeg::project_root()).map_err(|e| e.to_string())?;
     let mut transcriber = Transcriber::new(cfg.transcribe.clone(), &cfg.paths.cache_dir, Box::new(engine)).map_err(|e| e.to_string())?;
@@ -1170,6 +1218,7 @@ fn retranscribe_clip(cfg: &Config, podcast: &Source, clip: &mut Window) -> Resul
         Err(error) if error.is_no_speech() => Default::default(),
         Err(error) => return Err(error.to_string()),
     };
+    let corrected = std::mem::take(&mut clip.words);
     clip.words = words;
     clip.text = text;
     let mut clips = vec![clip.clone()];
@@ -1177,6 +1226,8 @@ fn retranscribe_clip(cfg: &Config, podcast: &Source, clip: &mut Window) -> Resul
     let mut judge = ClipJudge::new(cfg.llm.clone(), Some(Path::new(&cfg.paths.cache_dir)));
     translate_clips(cfg, &podcast.path, podcast.duration, &mut clips, &mut judge);
     *clip = clips.remove(0);
+    clip.words = keep_corrected(&corrected, std::mem::take(&mut clip.words));
+    clip.text = clip.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
     Ok(())
 }
 
@@ -1808,6 +1859,48 @@ mod tests {
         assert!(!cfg.llm.enabled && !cfg.subtitles.censor_profanity && !cfg.title_card.enabled && !cfg.context.enabled);
         assert!(!cfg.metadata.enabled && !cfg.reframe.enabled && !cfg.jumpcuts.enabled && !cfg.zoom.enabled && !cfg.prescan.enabled);
         assert_eq!(cfg.transcribe.language, None);
+    }
+
+    #[test]
+    fn dos_trozos_seguidos_se_escuchan_juntos() {
+        let ventana = |a: f64, b: f64| Window::new(a, b, Vec::new(), String::new());
+        let clips = [ventana(40.0, 70.0), ventana(10.0, 40.0), ventana(200.0, 230.0)];
+        assert_eq!(clip_regions(&clips, 230.5), [(9.0, 71.0), (199.0, 230.5)]);
+        assert_eq!(clip_regions(&[ventana(0.5, 10.0)], 0.0), [(0.0, 11.0)], "sin saber la duracion no se queda en nada");
+    }
+
+    #[test]
+    fn un_trozo_de_dos_palabras_tambien_lleva_subtitulos() {
+        use crate::words::{Segment, Transcript, Word};
+        let words = vec![Word::new("Hola", 10.0, 10.4), Word::new("Ana.", 10.5, 11.0)];
+        let transcript = Transcript { language: "es".into(), duration: 60.0, segments: vec![Segment { start: 10.0, end: 11.0, text: "Hola Ana.".into(), words }] };
+        let clip = Window::new(9.0, 12.0, Vec::new(), String::new());
+        assert_eq!(words_per_clip(&transcript, &[clip], |_, _| true)[0].as_ref().unwrap().1, "Hola Ana.");
+    }
+
+    #[test]
+    fn al_alargar_un_short_se_conservan_las_correcciones() {
+        use crate::words::Word;
+        let corregidas = [Word::new("Xokas", 10.0, 10.5), Word::new("viene", 10.6, 11.0)];
+        let oidas = vec![Word::new("hoy", 9.0, 9.4), Word::new("chocas", 10.0, 10.5), Word::new("viene", 10.6, 11.0), Word::new("tarde", 11.2, 11.6)];
+        let textos: Vec<String> = keep_corrected(&corregidas, oidas.clone()).into_iter().map(|w| w.text).collect();
+        assert_eq!(textos, ["hoy", "Xokas", "viene", "tarde"]);
+        assert_eq!(keep_corrected(&[], oidas).len(), 4);
+    }
+
+    #[test]
+    fn rehacer_un_short_no_usa_el_podcast_de_otro_montaje() {
+        let dir = tempfile::tempdir().unwrap();
+        // En work/ esta ya el podcast B; el short salio del A.
+        let video = dir.path().join("podcast.mp4");
+        std::fs::write(&video, b"el B").unwrap();
+        std::fs::write(dir.path().join("podcast.source"), "yt:BBBBBBBBBBB").unwrap();
+        let fuente = |id: &str| plan::PlanSource { ruta: video.to_string_lossy().into_owned(), titulo: "A".into(), duracion: 60.0, url: id.into() };
+        let cfg = { let mut c = Config::default(); c.layout.mode = "full".into(); c };
+        let plan_de = |id: &str| plan::Plan { path: PathBuf::new(), config: json!({}), podcast: fuente(id), background: Default::default(), extra_backgrounds: Vec::new(), clips: Vec::new() };
+        assert_eq!(plan_sources(&plan_de("https://youtu.be/BBBBBBBBBBB"), &cfg, dir.path()).unwrap().0.path, video);
+        // Del A no hay que coger el fichero: hay que descargarlo (aqui falla: la direccion no existe).
+        assert!(plan_sources(&plan_de("http://127.0.0.1:9/AAAAAAAAAAA"), &cfg, dir.path()).is_err());
     }
 
     #[test]

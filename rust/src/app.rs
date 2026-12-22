@@ -5,6 +5,8 @@
 //! se use como cualquier programa: doble clic, ventana, cerrar. Si WebView2 no
 //! esta disponible se abre en el navegador, que funciona igual.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tao::dpi::LogicalSize;
@@ -31,6 +33,8 @@ enum Request {
     Focus,
     Attention,
     Window(WindowCommand),
+    /// Se ha confirmado que se quiere cerrar con un trabajo a medias.
+    Quit,
 }
 
 /// Lo que los mandos de la pagina le piden a la ventana.
@@ -127,6 +131,7 @@ fn open_window(running: &Running) -> Result<std::convert::Infallible, String> {
     let event_loop = EventLoopBuilder::<Request>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let ipc_proxy = event_loop.create_proxy();
+    let quit_proxy = event_loop.create_proxy();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(300));
         if gui::take_focus_request() && proxy.send_event(Request::Focus).is_err() {
@@ -181,10 +186,32 @@ fn open_window(running: &Running) -> Result<std::convert::Infallible, String> {
         .map_err(|e| e.to_string())?;
 
     let job = running.app.job.clone();
-    let close = move |flow: &mut ControlFlow| {
-        job.stop(); // un trabajo a medias no se queda huerfano
-        let _ = std::fs::remove_file(instance_file());
-        *flow = ControlFlow::Exit;
+    let asking = Arc::new(AtomicBool::new(false));
+    let quit = {
+        let job = job.clone();
+        move |flow: &mut ControlFlow| {
+            job.stop(); // un trabajo a medias no se queda huerfano
+            let _ = std::fs::remove_file(instance_file());
+            *flow = ControlFlow::Exit;
+        }
+    };
+    // Cerrar pierde lo que haya en marcha y en la cola: eso se pregunta. En otro
+    // hilo, para que la ventana siga viva mientras se contesta.
+    let ask = move || {
+        if job.status() != "running" {
+            return false;
+        }
+        if !asking.swap(true, Ordering::SeqCst) {
+            let (asking, proxy, waiting) = (asking.clone(), quit_proxy.clone(), job.pending_len());
+            std::thread::spawn(move || {
+                let sure = confirm(&close_question(waiting));
+                asking.store(false, Ordering::SeqCst);
+                if sure {
+                    let _ = proxy.send_event(Request::Quit);
+                }
+            });
+        }
+        true
     };
     let mut maximized = false;
     event_loop.run(move |event, _, flow| {
@@ -193,7 +220,12 @@ fn open_window(running: &Running) -> Result<std::convert::Infallible, String> {
             let _ = webview.evaluate_script(&format!("window.__vsWindow && window.__vsWindow({maximized})"));
         };
         match event {
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => close(flow),
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                if !ask() {
+                    quit(flow);
+                }
+            }
+            Event::UserEvent(Request::Quit) => quit(flow),
             // El icono de maximizar cambia tambien si se hace con el teclado o
             // arrastrando la ventana al borde de la pantalla.
             Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
@@ -210,7 +242,11 @@ fn open_window(running: &Running) -> Result<std::convert::Infallible, String> {
                 WindowCommand::ResizeTopRight => drop(window.drag_resize_window(ResizeDirection::NorthEast)),
                 WindowCommand::Minimize => window.set_minimized(true),
                 WindowCommand::ToggleMaximize => window.set_maximized(!window.is_maximized()),
-                WindowCommand::Close => close(flow),
+                WindowCommand::Close => {
+                    if !ask() {
+                        quit(flow);
+                    }
+                }
                 WindowCommand::SendState => tell_page(window.is_maximized()),
             },
             Event::UserEvent(Request::Focus) => {
@@ -222,6 +258,26 @@ fn open_window(running: &Running) -> Result<std::convert::Infallible, String> {
             _ => {}
         }
     })
+}
+
+fn close_question(waiting: usize) -> String {
+    let queue = match waiting {
+        0 => String::new(),
+        1 => " y el que espera en la cola se pierde".to_string(),
+        n => format!(" y los {n} que esperan en la cola se pierden"),
+    };
+    format!("Hay un trabajo en marcha. Si cierras ahora se detiene{queue}.\n\n¿Cerrar Viral Shorts de todas formas?")
+}
+
+/// Pregunta de si o no.
+fn confirm(message: &str) -> bool {
+    let answer = rfd::MessageDialog::new()
+        .set_title("Viral Shorts")
+        .set_description(message)
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show();
+    answer == rfd::MessageDialogResult::Yes
 }
 
 /// Un aviso en ventana: sin consola no hay otro sitio donde decirlo.

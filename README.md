@@ -129,6 +129,18 @@ Cualquier ajuste se puede cambiar sin tocar el YAML: `--set subtitles.style=mark
 Cada versión publicada tiene aquí su entrada (`install\publicar.ps1` no deja
 publicar una versión sin ella). Lo más reciente, primero.
 
+### 1.11.1 (2026-12-22)
+
+- **Cada short con su vídeo**: retocar o rehacer un short ya no coge por error el último pódcast descargado, y abrir otro pódcast en el editor no enseña el vídeo ni los trozos del anterior.
+- **Descargas**: una descarga cortada ya no se mezcla con la de otro enlace. El descargador de YouTube se actualiza solo cuando se queda viejo, y si falla se prueba otra vez con el último. «Reintentar con Firefox/Edge/Chrome» repite justo lo que falló.
+- **Montaje**: parar o fallar a medias no deja shorts rotos ni pisa el que ya tenías. Si la tarjeta gráfica falla, se monta con el procesador. Los vídeos sin sonido también se pueden montar.
+- **Subtítulos**: las correcciones se conservan al recortar o alargar un short, se puede borrar una frase entera, los trozos muy cortos también llevan subtítulos y la censura ya no tapa palabras como «followers» o «Vergara».
+- **Cola**: detener un trabajo y lanzar otro enseguida ya no los pone a la vez. Un doble clic no lanza dos. Cerrar la ventana con un trabajo en marcha pregunta antes.
+- **YouTube**: si una subida de varios falla a mitad, reintentar no repite los que ya subieron.
+- **Mis shorts**: se recuerda la carpeta de salida al volver a abrir, carga rápido aunque haya muchos y borrar un short borra también sus copias.
+- **Canales seguidos**: se pueden seguir sin vídeo de fondo si la composición no lo usa, y los estrenos se montan cuando salen.
+- **Lo que escribes no se pierde**: ni al guardar una revisión, ni si se corta la conexión con el programa, ni si falla el montaje de tus trozos.
+
 ### 1.11.0 (2026-11-19)
 
 - **Plantilla Streamer**: busca la facecam (la cara que no se mueve de su esquina) y la pone arriba, con la partida abajo. Si en un clip no hay facecam, sale el directo entero, encajado.

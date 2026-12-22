@@ -7,7 +7,7 @@
 //!
 //! yt-dlp se usa como ejecutable (lo instala el instalador junto a ffmpeg).
 
-use std::io::{BufRead, BufReader};
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -100,7 +100,23 @@ pub fn fetch_with(ytdlp: &dyn YtDlp, url: &str, dest_base: &Path, cfg: &Download
         // montar el video de antes con el enlace nuevo.
         log::info!("El enlace ha cambiado: se descarga de nuevo en vez de reutilizar el video anterior.");
         remove_cache(dest_base, &info_path);
+        // Si no se deja borrar (abierto en otro programa), yt-dlp diria "ya
+        // descargado" y se montaria el video de antes.
+        if let Some(stuck) = find_existing(dest_base) {
+            return Err(DownloadError(format!(
+                "No se pudo borrar el video anterior ({}): lo tiene abierto otro programa. Cierralo y vuelve a intentarlo.",
+                stuck.display()
+            )));
+        }
     }
+
+    // Una descarga que se quedo a medias solo se continua si es del mismo
+    // enlace: los trozos de otro video se mezclarian con los de este.
+    let partial = partial_path(dest_base);
+    if std::fs::read_to_string(&partial).map_or(true, |saved| saved.trim() != source_key(url)) {
+        remove_leftovers(dest_base);
+    }
+    let _ = std::fs::write(&partial, source_key(url));
 
     log::info!("Descargando {url}");
     let info = ytdlp.download(url, dest_base, cfg)?;
@@ -113,6 +129,7 @@ pub fn fetch_with(ytdlp: &dyn YtDlp, url: &str, dest_base: &Path, cfg: &Download
     };
     save_info(&info, &info_path);
     write_source(url, dest_base);
+    let _ = std::fs::remove_file(&partial);
     build(downloaded, info)
 }
 
@@ -137,6 +154,28 @@ fn source_path(dest_base: &Path) -> PathBuf {
     dest_base.with_file_name(name)
 }
 
+/// De que enlace es la descarga que esta a medias.
+fn partial_path(dest_base: &Path) -> PathBuf {
+    let mut name = dest_base.file_name().unwrap_or_default().to_os_string();
+    name.push(".partial");
+    dest_base.with_file_name(name)
+}
+
+/// Borra lo que deja una descarga cortada: `podcast.mp4.part`,
+/// `podcast.f137.mp4`, `podcast.temp.mp4`, `podcast.mp4.ytdl`...
+fn remove_leftovers(dest_base: &Path) {
+    let parent = dest_base.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let Some(prefix) = dest_base.file_name().map(|n| format!("{}.", n.to_string_lossy())) else { return };
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(&prefix) else { continue };
+        let is_format = rest.strip_prefix('f').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()) && r.contains('.'));
+        if rest.contains(".part") || rest.contains(".ytdl") || rest.starts_with("temp.") || rest == "partial" || is_format {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn write_source(url: &str, dest_base: &Path) {
     let _ = std::fs::write(source_path(dest_base), source_key(url));
 }
@@ -146,9 +185,10 @@ fn write_source(url: &str, dest_base: &Path) {
 /// guardo yt-dlp. Si no se puede asegurar, se considera de otro enlace.
 fn cache_matches(url: &str, dest_base: &Path, info_path: &Path) -> bool {
     let wanted = source_key(url);
-    if let Ok(saved) = std::fs::read_to_string(source_path(dest_base)) {
-        return saved.trim() == wanted;
+    if std::fs::read_to_string(source_path(dest_base)).is_ok_and(|saved| saved.trim() == wanted) {
+        return true;
     }
+    // Un enlace pegado y la pagina que dice yt-dlp pueden escribirse distinto.
     let info: Option<Value> = std::fs::read_to_string(info_path).ok().and_then(|t| serde_json::from_str(&t).ok());
     let Some(info) = info else { return false };
     let from_id = info["id"].as_str().filter(|id| !id.is_empty()).map(|id| format!("yt:{id}"));
@@ -162,6 +202,18 @@ fn cache_matches(url: &str, dest_base: &Path, info_path: &Path) -> bool {
 pub fn identity(path: &Path) -> Option<String> {
     let marker = path.with_extension("source");
     std::fs::read_to_string(marker).ok().map(|key| key.trim().to_string()).filter(|key| !key.is_empty())
+}
+
+/// `path` sigue siendo el video de `url`? En la carpeta de trabajo todas las
+/// descargas se llaman igual: que `podcast.mp4` exista no quiere decir que sea
+/// el podcast que se busca, puede ser el siguiente que se descargo. Un fichero
+/// sin marca es del usuario y vale tal cual.
+pub fn still_the_same(path: &Path, url: &str) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let base = path.with_extension("");
+    url.trim().is_empty() || !source_path(&base).is_file() || cache_matches(url, &base, &info_path(&base))
 }
 
 /// Borra el video descargado en `dest_base`, con sus metadatos, para liberar
@@ -192,6 +244,7 @@ fn remove_cache(dest_base: &Path, info_path: &Path) {
     }
     let _ = std::fs::remove_file(info_path);
     let _ = std::fs::remove_file(source_path(dest_base));
+    remove_leftovers(dest_base);
 }
 
 fn info_path(dest_base: &Path) -> PathBuf {
@@ -232,16 +285,17 @@ fn save_info(info: &Value, info_path: &Path) {
 }
 
 /// Busca un fichero ya descargado, priorizando mp4 y despues el mas grande.
+/// Solo `<base>.<ext>`: `podcast.f137.mp4` o `podcast.temp.mp4` son trozos de
+/// una descarga que no termino (sin sonido, o a medias).
 pub fn find_existing(dest_base: &Path) -> Option<PathBuf> {
     let parent = dest_base.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let prefix = format!("{}.", dest_base.file_name()?.to_string_lossy());
     let mut candidates: Vec<(PathBuf, u64)> = std::fs::read_dir(parent)
         .ok()?
         .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
         .filter(|entry| {
-            let ext = entry.path().extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-            VIDEO_EXTS.contains(&ext.as_str())
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.strip_prefix(&prefix).is_some_and(|ext| VIDEO_EXTS.contains(&ext.to_lowercase().as_str()))
         })
         .filter_map(|entry| {
             let size = entry.metadata().ok()?.len();
@@ -402,6 +456,19 @@ pub fn parse_progress_line(line: &str) -> Option<DownloadEvent> {
     }
 }
 
+/// Fallos que no arregla un yt-dlp nuevo: el video no se puede ver, no hay red
+/// o no hay disco. En los demas merece la pena probar con el ultimo.
+pub fn worth_updating(error: &str) -> bool {
+    let lowered = error.to_lowercase();
+    ![
+        "private video", "video unavailable", "has been removed", "members-only", "join this channel",
+        "getaddrinfo", "timed out", "connection refused", "no space left", "falta yt-dlp", "is not a valid url", "unsupported url",
+        "sign in to confirm your age",
+    ]
+    .iter()
+    .any(|known| lowered.contains(known))
+}
+
 pub struct YtDlpCli;
 
 impl YtDlpCli {
@@ -415,7 +482,20 @@ impl YtDlpCli {
         })
     }
 
+    /// YouTube cambia cada pocas semanas y un yt-dlp viejo deja de descargar.
+    /// Si falla y el que hay es el que instalo la app, se actualiza y se repite
+    /// una vez; si acaba de actualizarse, el fallo es otro.
     fn run(args: &[String], on_progress: bool) -> Result<(String, Vec<String>)> {
+        match Self::run_once(args, on_progress) {
+            Err(error) if worth_updating(&error.0) && crate::setup::refresh_ytdlp(&ffmpeg::project_root(), Duration::from_secs(12 * 3600)) => {
+                log::info!("yt-dlp actualizado: se repite la descarga.");
+                Self::run_once(args, on_progress)
+            }
+            other => other,
+        }
+    }
+
+    fn run_once(args: &[String], on_progress: bool) -> Result<(String, Vec<String>)> {
         let exe = Self::executable()?;
         let mut child = command(exe)
             .args(args)
@@ -429,7 +509,7 @@ impl YtDlpCli {
         let stderr = child.stderr.take().expect("stderr encauzado");
         let errors = thread::spawn(move || {
             let mut lines = Vec::new();
-            for line in BufReader::new(stderr).lines().map_while(std::result::Result::ok) {
+            for line in ffmpeg::lossy_lines(stderr) {
                 if !line.trim().is_empty() {
                     lines.push(line);
                 }
@@ -440,7 +520,7 @@ impl YtDlpCli {
         let stdout = child.stdout.take().expect("stdout encauzado");
         let last_report = Mutex::new(Instant::now() - Duration::from_secs(1));
         let mut captured = String::new();
-        for line in BufReader::new(stdout).lines().map_while(std::result::Result::ok) {
+        for line in ffmpeg::lossy_lines(stdout) {
             if on_progress {
                 match parse_progress_line(&line) {
                     Some(DownloadEvent::Finished) => progress::progress("descarga", 1.0, "descargando", true),
@@ -767,6 +847,72 @@ mod tests {
         let tercera = Falso { crea_video: true, ..Default::default() };
         fetch_with(&tercera, "https://youtu.be/ZZZZZZZZZZZ", &base, &DownloadConfig::default()).unwrap();
         assert_eq!(*tercera.llamadas.borrow(), ["download"]);
+    }
+
+    #[test]
+    fn los_trozos_de_una_descarga_cortada_no_pasan_por_el_video() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = |name: &str| std::fs::write(dir.path().join(name), b"trozo").unwrap();
+        for name in ["podcast.f137.mp4", "podcast.temp.mp4", "podcast.mp4.part", "podcast.f140.m4a.part-Frag3", "podcast.mp4.ytdl"] {
+            w(name);
+        }
+        w("background.mp4");
+        let base = dir.path().join("podcast");
+        assert!(find_existing(&base).is_none(), "un trozo sin sonido no es el video");
+
+        // Eran de otro enlace (o de no se sabe cual): fuera antes de descargar.
+        let falso = Falso { crea_video: true, ..Default::default() };
+        fetch_with(&falso, "https://youtu.be/BBBBBBBBBBB", &base, &DownloadConfig::default()).unwrap();
+        let mut quedan: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        quedan.sort();
+        assert_eq!(quedan, ["background.mp4", "podcast.info.json", "podcast.mp4", "podcast.source"]);
+    }
+
+    #[test]
+    fn una_descarga_cortada_del_mismo_enlace_se_continua() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("podcast");
+        std::fs::write(dir.path().join("podcast.partial"), "yt:BBBBBBBBBBB").unwrap();
+        std::fs::write(dir.path().join("podcast.mp4.part"), b"media").unwrap();
+        struct Mira(PathBuf, RefCell<bool>);
+        impl YtDlp for Mira {
+            fn download(&self, _: &str, _: &Path, _: &DownloadConfig) -> Result<Value> {
+                *self.1.borrow_mut() = self.0.is_file();
+                Err(DownloadError("sin red".into()))
+            }
+            fn metadata(&self, _: &str, _: &DownloadConfig) -> Result<Value> {
+                unreachable!()
+            }
+        }
+        let mira = Mira(dir.path().join("podcast.mp4.part"), RefCell::new(false));
+        let _ = fetch_with(&mira, "https://youtu.be/BBBBBBBBBBB", &base, &DownloadConfig::default());
+        assert!(*mira.1.borrow(), "lo ya bajado del mismo video se aprovecha");
+        let _ = fetch_with(&mira, "https://youtu.be/CCCCCCCCCCC", &base, &DownloadConfig::default());
+        assert!(!*mira.1.borrow(), "lo de otro video no");
+    }
+
+    #[test]
+    fn el_podcast_de_la_carpeta_de_trabajo_puede_ser_ya_otro() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("podcast");
+        let falso = Falso { crea_video: true, ..Default::default() };
+        let video = fetch_with(&falso, "https://youtu.be/AAAAAAAAAAA", &base, &DownloadConfig::default()).unwrap();
+        assert!(still_the_same(&video.path, "https://www.youtube.com/watch?v=AAAAAAAAAAA"));
+        fetch_with(&falso, "https://youtu.be/BBBBBBBBBBB", &base, &DownloadConfig::default()).unwrap();
+        assert!(!still_the_same(&video.path, "https://www.youtube.com/watch?v=AAAAAAAAAAA"), "el fichero existe, pero es otro podcast");
+        assert!(!still_the_same(&dir.path().join("nada.mp4"), ""));
+        // Un fichero propio, sin marca, vale aunque lleve enlace.
+        let propio = dir.path().join("mio.mp4");
+        std::fs::write(&propio, b"x").unwrap();
+        assert!(still_the_same(&propio, "https://youtu.be/AAAAAAAAAAA"));
+    }
+
+    #[test]
+    fn cuando_merece_la_pena_actualizar_yt_dlp() {
+        assert!(worth_updating("ERROR: [youtube] x: Unable to extract player response"));
+        assert!(worth_updating("ERROR: unable to download video data: HTTP Error 403: Forbidden"));
+        assert!(!worth_updating("ERROR: [youtube] x: Private video. Sign in if you've been granted access"));
+        assert!(!worth_updating("<urlopen error [Errno 11001] getaddrinfo failed>"));
     }
 
     #[test]

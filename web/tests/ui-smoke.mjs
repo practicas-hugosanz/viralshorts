@@ -295,6 +295,127 @@ check('las notas de version salen como lista con negrita', misc.lista && misc.ne
 check('la cola se puede reordenar y saltar', misc.cola && misc.saltar);
 check('la transcripcion en directo se pinta con su minuto', misc.directo);
 
+// ------------------------------------------------------------ errores que contaron los usuarios (1.12)
+const arreglos = await run(`(async () => {
+  const out = {};
+  const wait = (ms) => new Promise(r => setTimeout(r, ms));
+  const realPost = post;
+  const calls = [];
+  let answer = async () => ({ ok: true });
+  post = async (path, body) => { calls.push({ path, body }); return answer(path, body); };
+  try {
+    // Dos podcasts descargados comparten ruta: el segundo no hereda los trozos del primero.
+    localStorage.removeItem("viralshorts.trozos");
+    const ruta = "C:/datos/work/podcast.mp4";
+    await openEditor({ ruta, origen: "https://youtu.be/AAAAAAAAAAA", titulo: "A", duracion: 100 });
+    ED.trozos = [[10, 40]]; edSave();
+    const antes = edVideo.src;
+    await openEditor({ ruta, origen: "https://youtu.be/BBBBBBBBBBB", titulo: "B", duracion: 200 });
+    out.otroPodcast = ED.trozos.length === 0 && ED.dur === 200 && edVideo.src !== antes;
+    await openEditor({ ruta, origen: "https://youtu.be/AAAAAAAAAAA", titulo: "A", duracion: 100 });
+    out.vuelveAlPrimero = JSON.stringify(ED.trozos) === "[[10,40]]";
+
+    // Montar no olvida los trozos hasta que salen bien.
+    calls.length = 0;
+    MODELS = [];
+    await edRender();
+    out.montaTrozos = calls.some(c => c.path === "/api/run" && c.body.moments.length === 1);
+    out.sinPerderlos = !!localStorage.getItem("viralshorts.trozos");
+    const fire = (e) => events.onmessage({ data: JSON.stringify(e) });
+    fire({ type: "job", status: "running", podcast: "https://youtu.be/AAAAAAAAAAA", trozos: 1 });
+    fire({ type: "finished", ok: 0, total: 1 });
+    out.siFallaSiguen = !!localStorage.getItem("viralshorts.trozos");
+    fire({ type: "finished", ok: 1, total: 1 });
+    out.alSalirSeOlvidan = !localStorage.getItem("viralshorts.trozos");
+    fire({ type: "job", status: "done" });
+
+    // Borrar una frase entera de los subtitulos la quita.
+    await openEditor({ ruta, origen: "https://youtu.be/CCCCCCCCCCC", titulo: "C", duracion: 100 });
+    ED.mode = "retoque";
+    const palabras = ["Hola.", "Esto", "sobra.", "Adios."].map((text, i) => ({ text, start: i * 2, end: i * 2 + 1 }));
+    ED.rt = { id: "x", clip: { inicio: 0, fin: 8 }, words: palabras, known: [0, 8], dirty: false, version: 1, key: "", blocks: [], now: -1 };
+    ED.sel = [0, 8];
+    edApplyMode(); edPaintSubs(); edPaintWords();
+    const cajas = $("ed-subs").querySelectorAll("textarea");
+    const escribir = (caja, texto) => { caja.value = texto; caja.dispatchEvent(new Event("input", { bubbles: true })); };
+    const todas = () => ED.rt.words.map(w => w.text).join(" ");
+    [...cajas].filter(c => /Esto|sobra/.test(c.value)).forEach(c => escribir(c, ""));
+    out.borraFrase = todas() === "Hola. Adios." && $("ed-words-text").querySelectorAll(".ed-w").length === 2;
+    escribir([...cajas].find(c => c.value === ""), "Vuelve");
+    out.reescribeFrase = todas() === "Hola. Vuelve Adios.";
+    closeEditor();
+
+    // Subir varios: si uno falla, reintentar no repite los que ya subieron.
+    const items = [1, 2, 3].map(n => ({ id: "r/short_" + n + ".mp4", titulo: "S" + n }));
+    openYtPlan(items, false);
+    let fallar = true;
+    answer = async (path, body) => { if (path === "/api/youtube/upload" && fallar && body.id.includes("short_2")) throw new Error("cuota"); return { ok: true }; };
+    calls.length = 0;
+    await ypGo();
+    out.avisaDelFallo = $("yp-msg").textContent.includes("cuota") && $("yt-plan").open && !$("yp-go").disabled;
+    fallar = false;
+    await ypGo();
+    out.sinDuplicados = calls.filter(c => c.path === "/api/youtube/upload").map(c => c.body.id.match(/\\d/)[0]).join("") === "1223";
+    answer = async () => ({ ok: true });
+
+    // Un doble clic no lanza dos trabajos.
+    await wait(800);                 // que se suelte el seguro del montaje de antes
+    calls.length = 0;
+    $("podcast").value = "p.mp4"; $("background").value = "b.mp4";
+    launch(false); launch(false);
+    await wait(50);
+    out.unSoloTrabajo = calls.filter(c => c.path === "/api/run").length === 1;
+    await wait(800);
+
+    // Con la duracion al reves se avisa y no se lanza nada.
+    calls.length = 0;
+    $("min_duration").value = 50; $("max_duration").value = 20; presetFromFields();
+    await launchNow(false);
+    out.duracionAlReves = calls.length === 0 && $("banner").textContent.includes("al revés");
+    clearBanner($("banner"));
+
+    // Unos ajustes a medida no dejan marcada una opcion que no es, tampoco al volver a abrir.
+    $("min_duration").value = 33; $("max_duration").value = 77; presetFromFields(); saveForm();
+    setRadio("length", "normal");
+    loadForm();
+    out.duracionAMedida = radio("length") === "" && $("chk-what-d").textContent.includes("de 33 a 77 s");
+    setRadio("length", "normal"); applyPresets(); saveForm();
+
+    // Reintentar con cookies repite lo que fallo, no lo ultimo de «Crear».
+    calls.length = 0;
+    await retryWithCookies("firefox", "Firefox");
+    out.reintento = calls.length === 1 && calls[0].path === "/api/retry" && calls[0].body.cookies === "firefox";
+    $("st_cookies").value = ""; saveForm();
+
+    // Si la conexion se corta y vuelve, no se pierde lo que se estaba escribiendo ni se cambia de pantalla.
+    fire({ type: "plan", ruta: "p.json", clips: [{ n: 1, seleccionado: true, titulo: "Uno", gancho: "", hashtags: [], palabras: "hola", marca: "0:01", duracion: 30, puntuacion: 1, recorte: { inicio: 0, fin: 0 } }] });
+    document.querySelector('.review [data-role="titulo"]').value = "A medio escribir";
+    go("ajustes");
+    fire({ type: "hello", status: "running", plan: { ruta: "p.json", clips: PLAN.clips }, live: [{ t: 1, texto: "una" }], notices: [], queue: [], clips: [], env: {} });
+    fire({ type: "hello", status: "running", plan: { ruta: "p.json", clips: PLAN.clips }, live: [{ t: 1, texto: "una" }], notices: [], queue: [], clips: [], env: {} });
+    out.reconecta = VIEW === "ajustes" && document.querySelector('.review [data-role="titulo"]').value === "A medio escribir" && $("live-lines").children.length === 1;
+    fire({ type: "job", status: "done" });
+
+    out.bot = explain("ERROR: Robot Wars episode failed").title === "No se ha podido generar";
+    out.cookies = explain("Sign in to confirm you're not a bot. Use --cookies for authentication").action === "cookies";
+    addBgExtra("otro.mp4");
+    $("clear").click();
+    out.empezarDeNuevo = bgExtras().length === 0 && $("podcast").value === "";
+  } finally { post = realPost; }
+  return out;
+})()`);
+check('un segundo pódcast descargado no hereda video ni trozos del primero', arreglos.otroPodcast && arreglos.vuelveAlPrimero);
+check('los trozos elegidos se guardan hasta que se montan bien', arreglos.montaTrozos && arreglos.sinPerderlos && arreglos.siFallaSiguen && arreglos.alSalirSeOlvidan);
+check('borrar una frase entera de los subtitulos la quita', arreglos.borraFrase && arreglos.reescribeFrase);
+check('reintentar una subida a YouTube no duplica videos', arreglos.avisaDelFallo && arreglos.sinDuplicados);
+check('un doble clic lanza un solo trabajo', arreglos.unSoloTrabajo);
+check('una duracion al reves se avisa antes de lanzar', arreglos.duracionAlReves);
+check('una duracion a medida no marca otra opcion', arreglos.duracionAMedida);
+check('reintentar con cookies repite lo que fallo', arreglos.reintento);
+check('al volver la conexion no se pierde lo escrito ni se salta de pantalla', arreglos.reconecta);
+check('los errores de YouTube se explican por lo que son', arreglos.bot && arreglos.cookies);
+check('«Empezar de nuevo» quita tambien los fondos de mas', arreglos.empezarDeNuevo);
+
 // ------------------------------------------------------------ biblioteca
 const lib = await run(`(async () => {
   await loadLibrary();

@@ -32,7 +32,7 @@ use crate::config::Config;
 use crate::ffmpeg;
 use crate::pipeline;
 use crate::plan;
-use crate::{channels, fonts, library, progress, setup, update, youtube};
+use crate::{channels, download, fonts, library, progress, setup, update, youtube};
 
 pub const DEFAULT_PORT: u16 = 8760;
 const INDEX_HTML: &str = include_str!("../../web/index.html");
@@ -132,8 +132,8 @@ const STYLE_FIELDS: [(&str, &str, Kind); 52] = [
     ("hook_time", "hook.duration", Kind::Float(1.5, 8.0)),
     ("trim_burned", "subtitles.trim_burned", Kind::Flag),
     ("llm_provider", "llm.provider", Kind::Choice(&["claude", "local"])),
-    ("llm_url", "llm.local_url", Kind::Text),
-    ("llm_model", "llm.local_model", Kind::Text),
+    ("llm_url", "llm.local_url", Kind::Long),
+    ("llm_model", "llm.local_model", Kind::Long),
 ];
 
 /// Navegadores de los que yt-dlp sabe leer las cookies.
@@ -313,6 +313,7 @@ pub fn moments_arg(value: &Value) -> Option<String> {
 pub fn remake_command(form: &Value) -> Vec<String> {
     let mut args = vec!["--remake".to_string(), value_text(&form["remake"])];
     keep_source_arg(form, &mut args);
+    cookies_arg(form, &mut args);
     args
 }
 
@@ -327,7 +328,16 @@ pub fn plan_command(form: &Value) -> Vec<String> {
         args.extend(["--output".into(), value_text(&form["output"])]);
     }
     keep_source_arg(form, &mut args);
+    cookies_arg(form, &mut args);
     args
+}
+
+/// Rehacer puede tener que descargar otra vez el video, y YouTube pedir que se
+/// haya iniciado sesion: valen las cookies de ahora, no las de cuando se monto.
+fn cookies_arg(form: &Value, args: &mut Vec<String>) {
+    for (setting, value) in style_pairs(&json!({"style": {"cookies": form["cookies"]}})) {
+        args.extend(["--set".to_string(), format!("{setting}={}", value_text(&value))]);
+    }
 }
 
 /// "Borrar el video descargado al terminar" viene encendido de serie: solo
@@ -430,6 +440,14 @@ struct State {
     retouching: Option<String>,
     pending: Vec<Value>,
     killer: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Hay un proceso vivo. No es lo mismo que "running": al pulsar Detener el
+    /// estado cambia en el acto, pero el proceso tarda en morir, y lanzar otro
+    /// en ese hueco los pondria a pelearse por la carpeta de trabajo.
+    busy: bool,
+    /// Lo que se pidio en el trabajo en marcha.
+    current: Option<Value>,
+    /// Lo que se pidio en el ultimo que fallo, para poder repetirlo.
+    failed: Option<Value>,
 }
 
 /// La ejecucion en marcha, mas la cola de las que esperan.
@@ -451,7 +469,7 @@ impl Job {
     pub fn with_handoff(root: &Path, spawner: Spawner, handoff: Duration) -> Arc<Self> {
         let mut state = empty_state();
         state.output_dir = latest_run_dir(&root.join("output"));
-        state.base_dir = configured_output_dir(root);
+        state.base_dir = last_output_dir(root).unwrap_or_else(|| configured_output_dir(root));
         Arc::new(Self { root: root.to_path_buf(), spawner, state: Mutex::new(state), subscribers: Mutex::new(Vec::new()), handoff })
     }
 
@@ -494,6 +512,18 @@ impl Job {
         self.lock().status.clone()
     }
 
+    /// Hay un proceso vivo, aunque ya se le haya dicho que pare.
+    pub fn busy(&self) -> bool {
+        self.lock().busy
+    }
+
+    /// El short de este plan se esta rehaciendo o espera en la cola para ello.
+    pub fn is_remaking(&self, plan: &Path) -> bool {
+        let plan = plan.to_string_lossy();
+        let state = self.lock();
+        state.current.iter().chain(&state.pending).any(|item| item["remake"].as_str() == Some(&*plan))
+    }
+
     pub fn output_dir(&self) -> PathBuf {
         self.lock().output_dir.clone()
     }
@@ -530,10 +560,10 @@ impl Job {
 
     pub fn set_plan(&self, path: PathBuf, clips: Vec<Value>) {
         let mut state = self.lock();
-        state.plan_path = Some(path.clone());
-        state.plan_clips = clips.clone();
-        drop(state);
-        self.publish(json!({"type": "plan", "ruta": path.to_string_lossy(), "clips": clips}));
+        // Sin anunciarlo: quien guarda ya recibe los clips en la respuesta, y un
+        // evento "plan" repintaria la pagina encima de lo que se este escribiendo.
+        state.plan_path = Some(path);
+        state.plan_clips = clips;
     }
 
     pub fn pending_len(&self) -> usize {
@@ -598,7 +628,7 @@ impl Job {
     /// lanzaria su trabajo a la vez que el que sale de la cola.
     pub fn enqueue(self: &Arc<Self>, form: Value) -> Value {
         let mut state = self.lock();
-        if state.status == "running" {
+        if state.busy {
             state.pending.push(form);
             let queue = queue_summary(&state);
             let position = state.pending.len();
@@ -610,7 +640,20 @@ impl Job {
         json!({"ok": true, "encolado": false})
     }
 
+    /// Repite el ultimo trabajo que fallo, ahora con las cookies de un navegador.
+    pub fn retry(self: &Arc<Self>, cookies: &str) -> Option<Value> {
+        let mut form = self.lock().failed.take()?;
+        form["cookies"] = json!(cookies);
+        if !form["style"].is_object() {
+            form["style"] = json!({});
+        }
+        form["style"]["cookies"] = json!(cookies);
+        Some(self.enqueue(form))
+    }
+
     fn start(self: &Arc<Self>, state: &mut State, form: Value) {
+        state.busy = true;
+        state.current = Some(form.clone());
         state.status = "running".into();
         state.stage = "preparando".into();
         state.log.clear();
@@ -626,6 +669,7 @@ impl Job {
             None => configured_output_dir(&self.root),
         };
         state.output_dir = state.base_dir.clone();
+        remember_output_dir(&self.root, &state.base_dir);
 
         let args = if truthy(&form["remake"]) {
             remake_command(&form)
@@ -647,7 +691,10 @@ impl Job {
         state.preparing = truthy(&form["prepare"]) && !truthy(&form["from_plan"]) && !truthy(&form["remake"]);
         state.retouching = form["retoque"].as_str().filter(|_| state.preparing).map(str::to_string);
         let queue = queue_summary(state);
-        self.publish(json!({"type": "job", "status": "running", "queue": queue, "elegir": state.preparing}));
+        self.publish(json!({
+            "type": "job", "status": "running", "queue": queue, "elegir": state.preparing,
+            "podcast": form["podcast"], "trozos": form["moments"].as_array().map_or(0, Vec::len),
+        }));
         self.push_log(state, format!("$ {}", args.join(" ")));
 
         match (self.spawner)(&args, &self.root) {
@@ -660,6 +707,8 @@ impl Job {
                 // Sin esto el estado se quedaba en "running" para siempre y la
                 // cola no volvia a arrancar nada.
                 state.status = "error".into();
+                state.busy = false;
+                state.failed = state.current.take();
                 self.push_log(state, format!("No se pudo lanzar el pipeline: {error}"));
                 let queue = queue_summary(state);
                 self.publish(json!({"type": "job", "status": "error", "code": Value::Null, "queue": queue}));
@@ -709,6 +758,11 @@ impl Job {
             state.status = if code == 0 { "done".into() } else { "error".into() };
         }
         state.killer = None;
+        state.busy = false;
+        let form = state.current.take();
+        if state.status == "error" {
+            state.failed = form;
+        }
         let (status, queue) = (state.status.clone(), queue_summary(&state));
         self.publish(json!({"type": "job", "status": status, "code": code, "queue": queue}));
 
@@ -788,6 +842,9 @@ fn empty_state() -> State {
         retouching: None,
         pending: Vec::new(),
         killer: None,
+        busy: false,
+        current: None,
+        failed: None,
     }
 }
 
@@ -853,6 +910,28 @@ pub fn configured_output_dir(root: &Path) -> PathBuf {
     if dir.is_absolute() { dir } else { root.join(dir) }
 }
 
+/// Donde se apunta la carpeta de salida del ultimo trabajo.
+fn output_note(root: &Path) -> PathBuf {
+    root.join("work").join("ultima_salida.txt")
+}
+
+/// La carpeta elegida en la interfaz solo viaja con cada trabajo: sin apuntarla,
+/// al volver a abrir la aplicacion «Mis shorts» salia vacio.
+fn last_output_dir(root: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(output_note(root)).ok()?;
+    Some(PathBuf::from(text.trim())).filter(|dir| dir.is_absolute() && dir.is_dir())
+}
+
+fn remember_output_dir(root: &Path, dir: &Path) {
+    let note = output_note(root);
+    if let Some(folder) = note.parent() {
+        let _ = std::fs::create_dir_all(folder);
+    }
+    if let Err(error) = std::fs::write(&note, dir.to_string_lossy().as_bytes()) {
+        log::debug!("No se pudo apuntar la carpeta de salida: {error}");
+    }
+}
+
 /// Lo que la interfaz necesita para avisar ANTES de fallar a mitad. Enterarse de
 /// que falta ffmpeg, la clave de Claude o la fuente de los subtitulos cuando
 /// llevas veinte minutos transcribiendo es la peor forma posible de enterarse.
@@ -895,7 +974,7 @@ pub fn scan_output(folder: &Path) -> Vec<Value> {
             name.starts_with("short_") && name.ends_with(".mp4")
         })
         .collect();
-    videos.sort();
+    videos.sort_by_key(|video| crate::exports::short_order(video));
 
     videos
         .into_iter()
@@ -970,7 +1049,10 @@ pub fn probe_title(url: &str, cache: &Mutex<HashMap<String, Value>>) -> Value {
         return json!({"ok": false, "error": "falta yt-dlp"});
     };
 
-    cache.lock().unwrap().insert(url.to_string(), answer.clone());
+    // Un fallo no se recuerda: puede ser la conexion, y a la siguiente ir bien.
+    if answer["ok"] == true {
+        cache.lock().unwrap().insert(url.to_string(), answer.clone());
+    }
     answer
 }
 
@@ -1051,18 +1133,29 @@ impl App {
 
     /// Baja e instala la version que se ofrece, si no hay un trabajo en marcha.
     fn start_update_install(&self) -> Result<(), String> {
-        if self.job.status() == "running" {
-            return Err("Hay un trabajo en marcha. Espera a que termine (o detenlo) y actualiza despues.".into());
+        const BUSY: &str = "Hay un trabajo en marcha. Espera a que termine (o detenlo) y actualiza despues.";
+        if self.job.busy() {
+            return Err(BUSY.into());
         }
-        let (state, launch, quit) = (self.updates.clone(), self.run_installer.clone(), self.quit.clone());
-        std::thread::spawn(move || update::run_install(&state, &*launch, &*quit));
+        let (state, launch, quit, job) = (self.updates.clone(), self.run_installer.clone(), self.quit.clone(), self.job.clone());
+        std::thread::spawn(move || {
+            // La descarga tarda: si entre tanto ha empezado un trabajo, no se corta.
+            let launch = |installer: &Path| if job.busy() { Err(std::io::Error::other(BUSY)) } else { launch(installer) };
+            update::run_install(&state, &launch, &*quit)
+        });
         Ok(())
     }
 
     /// Lanza la instalacion de lo que falte (o del motor de GPU) en un hilo.
-    fn start_setup(&self, tools: Vec<setup::Tool>) {
+    /// Devuelve false si ya hay otra en marcha. El estado queda en "instalando"
+    /// antes de volver: si no, la interfaz podia leer el "Listo" de la anterior.
+    fn start_setup(&self, tools: Vec<setup::Tool>) -> bool {
+        if !setup::begin(&self.setup) {
+            return false;
+        }
         let (root, state) = (self.root.clone(), self.setup.clone());
-        std::thread::spawn(move || setup::install(&root, &tools, &state));
+        std::thread::spawn(move || setup::install_begun(&root, &tools, &state));
+        true
     }
 }
 
@@ -1378,8 +1471,13 @@ fn serve_file(app: &Arc<App>, name: &str, request: &Request, stream: &mut TcpStr
 /// El podcast preparado para elegir los trozos a mano. La ruta sale del
 /// estado del servidor, nunca de la peticion.
 fn serve_source(app: &Arc<App>, request: &Request, stream: &mut TcpStream) {
-    let path = app.job.source().and_then(|s| s["ruta"].as_str().map(PathBuf::from));
-    match path.filter(|p| p.is_file()) {
+    // En la carpeta de trabajo puede estar ya el podcast de otro trabajo: mejor
+    // sin imagen que ensenar un video que no es.
+    let path = app.job.source().and_then(|s| {
+        let path = PathBuf::from(s["ruta"].as_str()?);
+        download::still_the_same(&path, s["origen"].as_str().unwrap_or("")).then_some(path)
+    });
+    match path {
         Some(path) => stream_file(&path, request, stream),
         None => respond_error(stream, 404, "no hay ningun podcast preparado"),
     }
@@ -1496,8 +1594,13 @@ fn handle_post(app: &Arc<App>, request: &Request, stream: &mut TcpStream) {
             }
             (200, json!({"ok": true}))
         }
+        "/api/retry" => match app.job.retry(body["cookies"].as_str().unwrap_or("")) {
+            Some(answer) => (200, answer),
+            None => (409, json!({"ok": false, "error": "No hay nada que repetir: vuelve a lanzarlo."})),
+        },
         "/api/queue/remove" => (200, json!({"ok": app.job.remove_pending(body["n"].as_u64().unwrap_or(0) as usize)})),
         "/api/queue/move" => (200, json!({"ok": app.job.move_pending(body["n"].as_u64().unwrap_or(0) as usize, body["delta"].as_i64().unwrap_or(0))})),
+        "/api/short/delete" if short_in_use(app, &body) => (409, json!({"ok": false, "error": IN_USE})),
         "/api/short/delete" => match library::delete_short(&app.job.base_dir(), body["id"].as_str().unwrap_or("")) {
             Ok(removed) => (200, json!({"ok": true, "borrados": removed})),
             Err(error) => (400, json!({"ok": false, "error": error})),
@@ -1544,7 +1647,7 @@ fn handle_post(app: &Arc<App>, request: &Request, stream: &mut TcpStream) {
         }
         "/api/short/remake" => remake_short(app, &body),
         "/api/short/undo" => {
-            if app.job.status() == "running" {
+            if app.job.busy() || short_in_use(app, &body) {
                 (409, json!({"ok": false, "error": "Espera a que termine lo que hay en marcha."}))
             } else {
                 match library::undo_retouch(&app.job.base_dir(), body["id"].as_str().unwrap_or("")) {
@@ -1627,8 +1730,14 @@ fn handle_post(app: &Arc<App>, request: &Request, stream: &mut TcpStream) {
             };
             match tools {
                 Ok(tools) => {
-                    app.start_setup(tools);
-                    (200, json!({"ok": true}))
+                    let extra = body["gpu"].as_bool().unwrap_or(false) || body["model"].is_string();
+                    // La pantalla del primer arranque puede pedirlo dos veces (al
+                    // recargarse): ahi que ya este en marcha es lo que se quiere.
+                    if app.start_setup(tools) || !extra {
+                        (200, json!({"ok": true}))
+                    } else {
+                        (409, json!({"ok": false, "error": "Ya se está descargando otra cosa. Espera a que termine y vuelve a intentarlo."}))
+                    }
                 }
                 Err(error) => (400, json!({"ok": false, "error": error})),
             }
@@ -1755,6 +1864,13 @@ fn show_notice(title: &str, text: &str) {
     }
 }
 
+const IN_USE: &str = "Este short se está rehaciendo. Espera a que termine.";
+
+/// El short de la peticion se esta rehaciendo, o esta en la cola para ello.
+fn short_in_use(app: &App, body: &Value) -> bool {
+    library::resolve_short(&app.job.base_dir(), body["id"].as_str().unwrap_or("")).is_some_and(|video| app.job.is_remaking(&pipeline::retouch_path(&video)))
+}
+
 const NOT_RETOUCHABLE: &str = "Este short se montó con una versión anterior y no guarda lo necesario para retocarlo. Los que hagas a partir de ahora sí.";
 
 /// Lo que se puede retocar de un short ya montado: texto, recorte y estilo del
@@ -1789,7 +1905,7 @@ fn retouch_info(base: &Path, id: &str) -> (u16, Value) {
             "palabras": words(&current.words),
             "original": current.original.as_ref().map(|o| words(&o.words)).unwrap_or_default(),
             "transcrito": [known.0, known.1],
-            "en_disco": Path::new(&saved.podcast.ruta).is_file(),
+            "en_disco": download::still_the_same(Path::new(&saved.podcast.ruta), &saved.podcast.url),
             "quitar_silencios": saved.config["jumpcuts"]["enabled"].as_bool().unwrap_or(true),
         });
     }
@@ -1806,7 +1922,7 @@ fn edit_short(app: &Arc<App>, body: &Value) -> (u16, Value) {
     let Ok(saved) = plan::load(&pipeline::retouch_path(&video)) else {
         return (409, json!({"ok": false, "error": NOT_RETOUCHABLE}));
     };
-    let origin = if Path::new(&saved.podcast.ruta).is_file() || saved.podcast.url.is_empty() { saved.podcast.ruta.clone() } else { saved.podcast.url.clone() };
+    let origin = if download::still_the_same(Path::new(&saved.podcast.ruta), &saved.podcast.url) || saved.podcast.url.is_empty() { saved.podcast.ruta.clone() } else { saved.podcast.url.clone() };
     if origin.is_empty() || (!Path::new(&origin).is_file() && saved.podcast.url.is_empty()) {
         return (409, json!({"ok": false, "error": "El vídeo de este short ya no está en tu ordenador. Vuelve a elegirlo y monta el short de nuevo."}));
     }
@@ -1828,6 +1944,10 @@ fn remake_short(app: &Arc<App>, body: &Value) -> (u16, Value) {
     if !path.is_file() {
         return (409, json!({"ok": false, "error": NOT_RETOUCHABLE}));
     }
+    // Dos retoques a la vez del mismo short se pisarian el plan y la copia para deshacer.
+    if app.job.is_remaking(&path) {
+        return (409, json!({"ok": false, "error": IN_USE}));
+    }
     // Antes de tocar nada: asi se puede volver a lo de ahora.
     if let Err(error) = library::backup_short(&video) {
         log::warn!("Sin copia para deshacer el retoque: {error}");
@@ -1848,7 +1968,7 @@ fn remake_short(app: &Arc<App>, body: &Value) -> (u16, Value) {
         }
     }
     let name = video.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let mut form = json!({"remake": path.to_string_lossy(), "podcast": name, "output": base.to_string_lossy()});
+    let mut form = json!({"remake": path.to_string_lossy(), "podcast": name, "output": base.to_string_lossy(), "cookies": body["cookies"].clone()});
     if !body["delete_source"].is_null() {
         form["delete_source"] = body["delete_source"].clone();
     }
@@ -1910,6 +2030,7 @@ fn render_plan(app: &Arc<App>, body: &Value) -> (u16, Value) {
             "podcast": podcast,
             "clips": only.len(),
             "delete_source": body["delete_source"].clone(),
+            "cookies": body["cookies"].clone(),
         })),
     )
 }
@@ -1991,6 +2112,15 @@ pub fn launch(port: u16) -> Result<Running, String> {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(3));
         checking.start_update_check();
+    });
+    // YouTube cambia cada pocas semanas y un yt-dlp viejo deja de descargar: se
+    // pone al dia solo, sin esperar a que falle.
+    let refreshing = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(8));
+        if !refreshing.job.busy() {
+            setup::refresh_ytdlp(&refreshing.root, Duration::from_secs(7 * 24 * 3600));
+        }
     });
     // Canales seguidos: se miran al poco de abrir y luego cada tres horas.
     let watching = app.clone();
@@ -2112,6 +2242,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap().keep();
         let job = Job::with_handoff(&dir, spawner, Duration::from_millis(5));
         Banco { job, lanzados, liberadores, parado }
+    }
+
+    /// Hasta que el proceso parado ha terminado de verdad.
+    fn esperar_libre(job: &Job) {
+        let t = Instant::now();
+        while job.busy() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!job.busy());
     }
 
     fn formulario(n: usize) -> Value {
@@ -2535,6 +2674,86 @@ la guapa=La Guapa"}));
         assert_eq!(b.job.status(), "stopped");
     }
 
+    /// Como `Falso`, pero tarda en morir cuando lo paran, como los de verdad.
+    struct Lento(Arc<Mutex<(usize, usize)>>, Arc<Mutex<bool>>);
+
+    impl Process for Lento {
+        fn read_lines(&mut self, _: &mut dyn FnMut(String)) {
+            let t = Instant::now();
+            while !*self.1.lock().unwrap() && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        fn wait(&mut self) -> i32 {
+            self.0.lock().unwrap().0 -= 1;
+            1
+        }
+        fn killer(&self) -> Box<dyn Fn() + Send + Sync> {
+            let parar = self.1.clone();
+            Box::new(move || *parar.lock().unwrap() = true)
+        }
+    }
+
+    #[test]
+    fn detener_y_volver_a_lanzar_no_deja_dos_a_la_vez() {
+        let cuenta: Arc<Mutex<(usize, usize)>> = Arc::default(); // (vivos, maximo)
+        let c = cuenta.clone();
+        let spawner: Spawner = Arc::new(move |_, _| {
+            let mut n = c.lock().unwrap();
+            n.0 += 1;
+            n.1 = n.1.max(n.0);
+            Ok(Box::new(Lento(c.clone(), Arc::default())) as Box<dyn Process>)
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let job = Job::with_handoff(dir.path(), spawner, Duration::from_millis(1));
+        job.enqueue(formulario(1));
+        job.stop();
+        assert_eq!(job.status(), "stopped");
+        assert!(job.busy(), "aun se esta muriendo");
+        assert_eq!(job.enqueue(formulario(2))["encolado"], true, "espera su turno");
+        assert!(wait_for_status(&job, "running", Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(job.status(), "running", "el final del primero no se lleva el estado del segundo");
+        assert_eq!(cuenta.lock().unwrap().1, 1, "nunca dos a la vez");
+        job.stop();
+        esperar_libre(&job);
+        assert_eq!(job.status(), "stopped", "el segundo tambien se puede parar");
+    }
+
+    #[test]
+    fn la_carpeta_de_salida_se_recuerda_al_volver_a_abrir() {
+        let b = banco(vec![], 0, false);
+        let salida = tempfile::tempdir().unwrap();
+        let mut form = formulario(1);
+        form["output"] = json!(salida.path().to_string_lossy());
+        b.job.enqueue(form);
+        b.job.stop();
+        let nueva = Job::new(&b.job.root, Arc::new(|_, _| Err(std::io::Error::other("nada"))));
+        assert_eq!(nueva.base_dir(), salida.path());
+    }
+
+    #[test]
+    fn lo_que_falla_se_repite_igual_pero_con_cookies() {
+        let b = banco(vec![], 3, false);
+        assert!(b.job.retry("firefox").is_none(), "aun no ha fallado nada");
+        b.job.enqueue(json!({"remake": "x.json", "podcast": "short_1.mp4"}));
+        b.liberadores.lock().unwrap()[0].send(()).unwrap();
+        assert!(wait_for_status(&b.job, "error", Duration::from_secs(5)));
+        assert_eq!(b.job.retry("firefox").unwrap()["ok"], true);
+        let lanzado = b.lanzados.lock().unwrap()[1].clone();
+        assert_eq!(lanzado[..2], ["--remake", "x.json"]);
+        assert!(lanzado.contains(&"download.cookies_from_browser=firefox".to_string()), "{lanzado:?}");
+        b.job.stop();
+    }
+
+    #[test]
+    fn rehacer_puede_usar_las_cookies_del_navegador() {
+        let args = remake_command(&json!({"remake": "x.json", "cookies": "firefox"}));
+        assert!(args.contains(&"download.cookies_from_browser=firefox".to_string()), "{args:?}");
+        assert_eq!(remake_command(&json!({"remake": "x.json", "cookies": "--exec"})).len(), 2);
+    }
+
     #[test]
     fn si_no_se_puede_lanzar_no_se_queda_en_running() {
         let b = banco(vec![], 0, true);
@@ -2750,7 +2969,10 @@ la guapa=La Guapa"}));
         assert_eq!(clip.words[3].start, 16.0, "cada palabra conserva su momento");
         assert_eq!(clip.meta.as_ref().unwrap().title, "Nuevo");
         assert_eq!(guardado.config["jumpcuts"]["enabled"], true, "sin pedirlo no se toca");
+        assert_eq!(remake_short(&app, &json!({"id": "pod_2026/short_2.mp4", "estilo": "neon"})).0, 409, "ya se esta rehaciendo");
+        assert_eq!(plan::load(&pipeline::retouch_path(&video)).unwrap().clips[0].style, "box", "y no se toca su plan");
         b.job.stop();
+        esperar_libre(&b.job);
         remake_short(&app, &json!({"id": "pod_2026/short_2.mp4", "quitar_silencios": false}));
         assert_eq!(plan::load(&pipeline::retouch_path(&video)).unwrap().config["jumpcuts"]["enabled"], false);
         assert_eq!(plan::single_slot(&pipeline::retouch_path(&video)), Some((2, 1)));
@@ -3066,7 +3288,7 @@ la guapa=La Guapa"}));
         let error = app.start_update_install().unwrap_err();
         assert!(error.contains("trabajo en marcha"), "{error}");
         b.job.stop();
-        assert!(wait_for_status(&b.job, "stopped", Duration::from_secs(5)));
+        esperar_libre(&b.job);
         assert!(app.start_update_install().is_ok(), "sin trabajo en marcha si se puede");
     }
 
