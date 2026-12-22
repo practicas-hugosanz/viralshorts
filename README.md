@@ -129,7 +129,7 @@ Cualquier ajuste se puede cambiar sin tocar el YAML: `--set subtitles.style=mark
 Cada versión publicada tiene aquí su entrada (`install\publicar.ps1` no deja
 publicar una versión sin ella). Lo más reciente, primero.
 
-### 1.11.1 (sin publicar)
+### 1.11.1 (2026-12-22)
 
 - **Cada short con su vídeo**: retocar o rehacer un short ya no coge por error el último pódcast descargado, y abrir otro pódcast en el editor no enseña el vídeo ni los trozos del anterior.
 - **Descargas**: una descarga cortada ya no se mezcla con la de otro enlace. El descargador de YouTube se actualiza solo cuando se queda viejo, y si falla se prueba otra vez con el último. «Reintentar con Firefox/Edge/Chrome» repite justo lo que falló.
